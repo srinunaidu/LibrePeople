@@ -106,18 +106,24 @@ describe("slice 5 — SuperAdminHome + gates + rail", () => {
       expect(nav, name).toContain(`name: "${name}"`)
     }
     // Full coverage: every canonical /admin/* App.tsx route appears in the
-    // groups; aliases appear only in the ADMIN_ALIASES redirect table.
+    // groups; aliases appear only in the ADMIN_ALIASES redirect table and
+    // hidden flag-only/shim paths only in HIDDEN_REDIRECTS (both served via
+    // the single shared AliasRedirect, never listed in the console).
     const app = read("src/App.tsx")
     const appAdmin = [...app.matchAll(/<Route path="(\/admin\/[^"]+)"/g)].map((m) => m[1])
     const aliasBlock = nav.slice(nav.indexOf("ADMIN_ALIASES"), nav.indexOf("export interface AdminConsoleItem"))
-    const groupBlock = nav.slice(nav.indexOf("ADMIN_GROUPS"))
-    const canonical = appAdmin.filter((p) => !new RegExp(`"${p}":`).test(aliasBlock))
+    const groupBlock = nav.slice(nav.indexOf("export const ADMIN_GROUPS"))
+    const hidden = ["/admin/employer-contributions", "/admin/essprofile", "/admin/scheduled-reporting"]
+    const canonical = appAdmin.filter((p) => !new RegExp(`"${p}":`).test(aliasBlock) && !hidden.includes(p))
     expect(canonical.length).toBeGreaterThanOrEqual(90)
     for (const p of canonical) {
       expect(groupBlock, p).toContain(`"${p}"`)
     }
     for (const alias of ["user-admin", "tenant-branding", "module-entitlements", "workflow-approval", "integration-credentials", "backup-restore", "locale-config", "ad-03", "ad-09", "project-status", "design-gallery", "hr-01", "data-quality"]) {
       expect(groupBlock.includes(`"/admin/${alias}"`), alias).toBe(false)
+    }
+    for (const h of hidden) {
+      expect(groupBlock.includes(`"${h}"`), h).toBe(false)
     }
   })
 

@@ -14,13 +14,13 @@ describe("CommandPalette conversational", () => {
     const item = parseConversationalQuery("show pending leaves")
     expect(item?.id).toBe("leave")
   })
-  test("parses 'payslip' → payroll", () => {
+  test("parses 'payslip' → pay", () => {
     const item = parseConversationalQuery("payslip")
-    expect(item?.id).toBe("payroll")
+    expect(item?.id).toBe("pay")
   })
-  test("parses 'show payslip' → payroll", () => {
+  test("parses 'show payslip' → pay", () => {
     const item = parseConversationalQuery("show payslip")
-    expect(item?.id).toBe("payroll")
+    expect(item?.id).toBe("pay")
   })
   test("parses 'leave' keyword", () => {
     const item = parseConversationalQuery("leave")

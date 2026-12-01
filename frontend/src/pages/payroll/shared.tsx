@@ -87,6 +87,62 @@ export interface PayInputs {
   approved_leave_requests?: number
   paid_leave_days?: number
   unpaid_leave_days?: number
+  /** Rows the run excluded — never paid, named with a reason (criterion 1). */
+  not_included?: { type: string; id?: number | null; reason: string }[]
+}
+
+/** Mask a bank account number to ****1234 (G5/criterion 9). */
+export function maskAccount(value: string | null | undefined): string {
+  if (!value) return "—"
+  const text = String(value)
+  const digits = text.replace(/\D/g, "")
+  return `****${(digits || text).slice(-4)}`
+}
+
+/** True when the server refused with the 409 withheld banner (criterion 5). */
+export function isWithheld(err: unknown): boolean {
+  const e = err as any
+  const code = e?.apiError?.code || e?.response?.data?.error?.code || ""
+  const status = e?.response?.status
+  return code === "pay_withheld" || status === 409
+}
+
+/** The FY26-27 / demo-pack withheld banner the 409 `pay_withheld` refusal carries. */
+export function WithheldBanner({ detail }: { detail?: string }) {
+  return (
+    <div
+      data-testid="withheld-banner"
+      role="alert"
+      className="rounded-md border border-warning-border bg-warning-bg px-4 py-3 text-sm text-warning-text"
+    >
+      <p className="font-semibold">Payroll for this period is withheld.</p>
+      <p className="mt-1">
+        Only verified in-standard FY25-26 runs can be processed, approved,
+        finalized, paid or downloaded. FY26-27 periods and demo/draft/skeleton
+        packs never pay. Nothing was calculated and nothing was changed.
+      </p>
+      {detail ? <p className="mt-1 text-xs opacity-80">{detail}</p> : null}
+    </div>
+  )
+}
+
+/** Rows the run excluded from payable totals, named with their reason. */
+export function NotIncludedList({ items }: { items?: { type: string; id?: number | null; reason: string }[] }) {
+  if (!items || items.length === 0) return null
+  return (
+    <div className="mt-2" data-testid="not-included-list">
+      <h5 className="text-xs font-semibold text-fg mb-1">
+        Not included in this slip ({items.length})
+      </h5>
+      <ul className="list-disc pl-5 text-xs text-text-secondary space-y-0.5">
+        {items.map((item, i) => (
+          <li key={`${item.type}-${item.id ?? i}`}>
+            {item.type} {item.id ?? ""} — {item.reason}
+          </li>
+        ))}
+      </ul>
+    </div>
+  )
 }
 
 /** The three payroll operation screens, and the one the reader is on. */
@@ -212,6 +268,7 @@ export function PayslipDetail({ slip, packStatus }: { slip: PaySlipRow; packStat
             This payslip carries no record of its inputs. It was written before the record existed.
           </p>
         )}
+        {inputs?.not_included ? <NotIncludedList items={inputs.not_included} /> : null}
       </div>
 
       {[

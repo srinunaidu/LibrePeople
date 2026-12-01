@@ -55,10 +55,12 @@ try:
 except FileNotFoundError:
     pass
 
+import pyotp  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 from app.core.database import Base, engine, SessionLocal  # noqa: E402
-from app.core.security import create_access_token, get_password_hash  # noqa: E402
+from app.core.mfa import generate_totp_secret  # noqa: E402
+from app.core.security import create_access_token, encrypt_secret, get_password_hash  # noqa: E402
 from app.main import app  # noqa: E402
 from app.api.v1.endpoints import assets as assets_endpoints  # noqa: E402
 from app.models.assets import Asset, AssetAssignment  # noqa: E402,F401
@@ -134,7 +136,13 @@ def _run() -> dict:
     emp_left = _employee("AST-LEFT", status="Terminated")
     emp_foreign = _employee("AST-FOR", tenant_id=TENANT_B)
 
+    _AST_SECRETS: dict[str, str] = {}
+
     def _user(username: str, role: str, employee_id=None) -> None:
+        secret = None
+        if role in ("SuperAdmin", "HR"):
+            secret = generate_totp_secret()
+            _AST_SECRETS[username] = secret
         db.add(
             User(
                 username=username,
@@ -144,6 +152,7 @@ def _run() -> dict:
                 is_active=True,
                 employee_id=employee_id,
                 mfa_enabled=role in ("SuperAdmin", "HR"),
+                mfa_secret_hash=encrypt_secret(secret) if secret else None,
             )
         )
         db.commit()
@@ -162,10 +171,20 @@ def _run() -> dict:
     client = TestClient(app, raise_server_exceptions=False)
 
     def _headers(username: str) -> dict:
-        token = client.post(
+        r = client.post(
             "/api/v1/auth/login",
             json={"username": username, "password": PASSWORD},
-        ).json()["access_token"]
+        )
+        if r.status_code == 202 and r.json().get("mfa_required"):
+            assert r.json().get("access_token") is None
+            r = client.post(
+                "/api/v1/auth/mfa/challenge",
+                json={
+                    "mfa_token": r.json()["mfa_token"],
+                    "totp_code": pyotp.TOTP(_AST_SECRETS[username]).now(),
+                },
+            )
+        token = r.json()["access_token"]
         return {"Authorization": f"Bearer {token}"}
 
     def _tenant_headers(username: str, tenant: str) -> dict:
@@ -616,7 +635,11 @@ def _run() -> dict:
         for name, detail in failures:
             print(f"  - {name}: {detail}")
     print("----------------------------------------------------------------")
-    shutil.rmtree(os.path.dirname(DB_PATH), ignore_errors=True)
+    # NOTE: the temp dir is deliberately NOT removed here. This module shares
+    # the process-wide engine/DB file with every other tests/ module (the
+    # first DATABASE_URL wins); deleting the directory poisons all modules
+    # that run after this one with "attempt to write a readonly database".
+    # A leaked temp dir per run is the cheaper price.
     _RESULT = results
     return results
 

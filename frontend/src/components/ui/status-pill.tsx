@@ -3,13 +3,13 @@ import * as React from "react"
 import { cn } from "@/lib/utils"
 
 const TONE_CLASSES: Record<StatusTone, string> = {
-  brand: "mk-chip",
-  teal: "mk-chip",
-  green: "mk-chip",
-  violet: "mk-chip",
-  amber: "mk-chip",
-  rose: "mk-chip",
-  slate: "mk-chip",
+  brand: "badge badge-brand",
+  teal: "badge badge-teal",
+  green: "badge badge-green",
+  violet: "badge badge-violet",
+  amber: "badge badge-amber",
+  rose: "badge badge-rose",
+  slate: "badge badge-slate",
 }
 
 const TONE_DOT_COLORS: Record<StatusTone, string> = {
@@ -47,17 +47,17 @@ export interface StatusPillProps extends Omit<React.HTMLAttributes<HTMLSpanEleme
   dot?: boolean
 }
 
-export function StatusPill({ status, tone, dot = false, className, ...props }: StatusPillProps) {
+export function StatusPill({ status, tone, dot = true, className, ...props }: StatusPillProps) {
   if (!status) return <span className="text-fg-muted">—</span>
 
   const resolvedTone: StatusTone = tone ?? (STATUS_TONES[status] as StatusTone) ?? "slate"
 
   return (
-    <span className={cn("mk-chip gap-1.5", className)} {...props}>
+    <span className={cn("gap-1.5", TONE_CLASSES[resolvedTone], className)} {...props}>
       {dot && (
         <span
           className={cn(
-            "mk-chip-dot",
+            "inline-block w-1.5 h-1.5 rounded-full shrink-0",
             TONE_DOT_COLORS[resolvedTone]
           )}
           aria-hidden="true"

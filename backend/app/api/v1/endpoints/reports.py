@@ -73,6 +73,10 @@ def audit(
     system history — every actor, action and record id across every module.
     Administrators who need it during an investigation should be audited in
     turn; see docs/ENTERPRISE_AUDIT.md P1-3.
+
+    Single-stack reader: this serves the same ``AuditLog`` chain table (and
+    chain) that ``GET /admin/audit/`` lists and ``GET /admin/audit/verify``
+    walks — a report slice, not a parallel query or second store.
     """
     return crud.audit_report(db, limit=limit)
 

@@ -48,16 +48,41 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
-from app.api.deps import ADMIN_ROLES, get_db, require_roles
+from app.api.deps import ADMIN_ROLES, get_db, require_roles_audit
 from app.core.audit import record_audit
 from app.core.audit_chain import ChainVerification, verify_chain
+from app.models.audit import AuditLog
 from app.models.user import User
-from app.schemas.audit import AuditVerification
+from app.schemas.audit import AuditLogOut, AuditVerification
 
 router = APIRouter()
+
+
+@router.get("/", response_model=list[AuditLogOut], operation_id="adminListAudit")
+def list_audit(
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    action: str | None = Query(default=None),
+    entity_type: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles_audit(*ADMIN_ROLES)),
+) -> Any:
+    """List audit entries, newest chain position first (LP-AUD-005/006).
+
+    The UI's audit views read the trail here so the mount they call
+    (``/admin/audit/*``) is the chain this module verifies — never an empty
+    parallel query. ``/reports/audit`` stays as the read-only report slice
+    over the same table; both readers query ``AuditLog``, the single stack.
+    """
+    query = db.query(AuditLog)
+    if action:
+        query = query.filter(AuditLog.action == action)
+    if entity_type:
+        query = query.filter(AuditLog.entity_type == entity_type)
+    return query.order_by(AuditLog.id.desc()).offset(offset).limit(limit).all()
 
 
 def _first_broken(result: ChainVerification) -> dict[str, Any] | None:
@@ -84,7 +109,7 @@ def _first_broken(result: ChainVerification) -> dict[str, Any] | None:
 @router.get("/verify", response_model=AuditVerification, operation_id="adminVerifyAudit")
 def verify_audit(
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_roles(*ADMIN_ROLES)),
+    current_user: User = Depends(require_roles_audit(*ADMIN_ROLES)),
 ) -> Any:
     """Walk the audit chain and report whether it still holds."""
     result = verify_chain(db)

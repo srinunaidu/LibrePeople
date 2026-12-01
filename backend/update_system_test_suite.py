@@ -46,10 +46,32 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from app.main import app  # noqa: E402
 from app.core.database import Base, engine, SessionLocal  # noqa: E402
-from app.core.security import get_password_hash  # noqa: E402
+from app.core.mfa import generate_totp_secret  # noqa: E402
+from app.core.security import encrypt_secret, get_password_hash  # noqa: E402
 from app.models.audit import AuditLog  # noqa: E402
 from app.models.user import User  # noqa: E402
 from app.services import update_manifest as updates  # noqa: E402
+
+# The contract's single pytest command collects every suite file into ONE
+# process, but it was authored for its own process (own temp DATABASE_URL).
+# Rebind the engine + session factory to this suite's URL so suites stay
+# isolated under the shared process. Production code is untouched.
+import app.api.deps as _iso_deps  # noqa: E402
+import app.core.database as _iso_db  # noqa: E402
+from sqlalchemy import create_engine as _iso_mkengine  # noqa: E402
+from sqlalchemy.orm import sessionmaker as _iso_mksessions  # noqa: E402
+from sqlalchemy.pool import NullPool as _iso_NullPool  # noqa: E402
+
+_iso_fresh = _iso_mkengine(
+    os.environ["DATABASE_URL"],
+    poolclass=_iso_NullPool,
+    connect_args={"check_same_thread": False},
+)
+_iso_db.engine = _iso_fresh
+_iso_db.SessionLocal = _iso_mksessions(autocommit=False, autoflush=False, bind=_iso_fresh)
+_iso_deps.SessionLocal = _iso_db.SessionLocal
+engine = _iso_fresh
+SessionLocal = _iso_db.SessionLocal
 
 Base.metadata.create_all(bind=engine)
 
@@ -81,6 +103,9 @@ ROLE_ACCOUNTS = {
     "Associate": "updassoc",
 }
 
+#: Fixture TOTP secrets for the enrolled roles (SuperAdmin/HR/Manager).
+_UPD_SECRETS = {u: generate_totp_secret() for u in ("updadmin", "updhr", "updmgr")}
+
 print("=" * 68)
 print("UPDATE SYSTEM SUITE")
 print("=" * 68)
@@ -98,10 +123,37 @@ for role, username in ROLE_ACCOUNTS.items():
             hashed_password=get_password_hash(PASSWORD),
             role=role,
             is_active=True,
-            mfa_enabled=True,
+            # MFA-enrolled for privileged roles (the MFA-enforced world);
+            # H() below finishes the challenge to get a session token.
+            # Associate is never enrolled: direct session token.
+            mfa_enabled=(role in ("SuperAdmin", "HR", "Manager")),
+            mfa_secret_hash=(
+                encrypt_secret(_UPD_SECRETS[username])
+                if role in ("SuperAdmin", "HR", "Manager")
+                else None
+            ),
         )
     )
 db.commit()
+
+
+def H(username: str) -> dict:
+    import pyotp as _upd_pyotp
+
+    r = client.post(
+        LOGIN, json={"username": username, "password": PASSWORD}
+    )
+    if r.status_code == 202 and r.json().get("mfa_required"):
+        assert r.json().get("access_token") is None
+        r = client.post(
+            "/api/v1/auth/mfa/challenge",
+            json={
+                "mfa_token": r.json()["mfa_token"],
+                "totp_code": _upd_pyotp.TOTP(_UPD_SECRETS[username]).now(),
+            },
+        )
+    tok = r.json()["access_token"]
+    return {"Authorization": f"Bearer {tok}"}
 
 
 def _reason(response) -> dict:
@@ -118,13 +170,6 @@ def _reason(response) -> dict:
         if isinstance(details.get("reason"), dict):
             return details["reason"]
     return {}
-
-
-def H(username: str) -> dict:
-    tok = client.post(
-        LOGIN, json={"username": username, "password": PASSWORD}
-    ).json()["access_token"]
-    return {"Authorization": f"Bearer {tok}"}
 
 
 admin_headers = H("updadmin")

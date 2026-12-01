@@ -240,3 +240,45 @@ class PaySlipOut(BaseModel):
 
     class Config:
         from_attributes = True
+
+
+class NotIncludedItem(BaseModel):
+    """One approved-inputs row the run excluded (criterion 1).
+
+    Unapproved time entries and provisional leave are never paid; they are
+    named here with the reason so the operator sees what was left out.
+    The same shape is embedded in ``PaySlipOut.inputs_json`` under the
+    ``not_included`` key and in reconciliation payslip details.
+    """
+
+    type: str = Field(description="time_entry | leave_request")
+    id: Optional[int] = Field(default=None, description="The excluded row id, when known.")
+    reason: str = Field(description="Why the row was excluded, e.g. time_entry_not_approved.")
+
+
+class WithheldBanner(BaseModel):
+    """The FY26-27 / demo-pack withheld banner (criterion 5, G4).
+
+    Served as the ``details`` of the 409 `pay_withheld` envelope on
+    process/approve/finalize/payment/payslip/bank: no transition proceeds,
+    nothing is calculated and nothing is changed.
+    """
+
+    action: str = Field(description="The refused action, e.g. process, approve, payment-file.")
+    reason: str = Field(description="Why the period or pack is withheld.")
+    pay_date: Optional[str] = Field(default=None, description="Period pay_date, YYYY-MM-DD.")
+    jurisdiction: Optional[str] = Field(default=None, description="Run jurisdiction, e.g. IN.")
+    rule_pack_id: Optional[str] = Field(default=None, description="The never-pay pack, when named.")
+
+
+def mask_bank_account_last4(value: Optional[str]) -> Optional[str]:
+    """Mask a bank account number to ****1234 (G5/criterion 9).
+
+    The downloadable bank file carries full numbers because the bank needs
+    them; every API response, preview and log carries only the last four.
+    """
+    if not value:
+        return value
+    text = str(value)
+    digits = "".join(ch for ch in text if ch.isdigit())
+    return f"****{(digits or text)[-4:]}"

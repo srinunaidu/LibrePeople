@@ -153,3 +153,65 @@ def decide_swap(
     db.commit()
     db.refresh(db_obj)
     return db_obj
+
+
+# --- Manual roster save (solver-absent path) -------------------------------- #
+
+def manual_save_roster(db: Session, entries: list) -> list:
+    """Persist manually entered roster rows without the solver.
+
+    Used when the solver is absent (ORTOOLS unavailable): no output is
+    fabricated, the rows the manager entered are stored as Scheduled with
+    their own notes. Exact duplicates (same employee/date/times) are
+    skipped so a retry never doubles the roster. Commits, like the other
+    writers in this module.
+    """
+    from app.models.scheduling import RosterEntry
+
+    saved: list = []
+    for item in entries:
+        if isinstance(item, dict):
+            employee_id = item["employee_id"]
+            work_date = item["work_date"]
+            start_time = item.get("start_time", "09:00")
+            end_time = item.get("end_time", "17:00")
+            is_night = bool(item.get("is_night", False))
+            notes = item.get("notes")
+            status = item.get("status", "Scheduled")
+        else:
+            employee_id = item.employee_id
+            work_date = item.work_date
+            start_time = item.start_time
+            end_time = item.end_time
+            is_night = bool(getattr(item, "is_night", False))
+            notes = getattr(item, "notes", None)
+            status = "Scheduled"
+        duplicate = (
+            db.query(RosterEntry)
+            .filter(
+                RosterEntry.employee_id == employee_id,
+                RosterEntry.work_date == work_date,
+                RosterEntry.start_time == start_time,
+                RosterEntry.end_time == end_time,
+            )
+            .first()
+        )
+        if duplicate is not None:
+            saved.append(duplicate)
+            continue
+        row = RosterEntry(
+            employee_id=employee_id,
+            work_date=work_date,
+            shift_template_id=None,
+            start_time=start_time,
+            end_time=end_time,
+            is_night=is_night,
+            status=status,
+            notes=notes or "Manual roster save (solver absent)",
+        )
+        db.add(row)
+        saved.append(row)
+    db.commit()
+    for row in saved:
+        db.refresh(row)
+    return saved

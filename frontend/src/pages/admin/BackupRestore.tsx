@@ -1,102 +1,105 @@
-/* AD-08 — Backup & restore verification (depends AD-04 + AD-07)
- * Uses client settings / test endpoint; shows backup status + restore readiness.
- * No fabricated backup sources; evidence = endpoint + audit chain.
+/* Wave7 — Backup & restore verification (SuperAdmin only).
+ *
+ * Reads GET /api/v1/admin/status (backup block + warnings): whether a
+ * backup is arranged, when the last one succeeded, whether it is stale,
+ * and the last PROVEN restore drill (at/target/result). No settings are
+ * read and none are rendered — the panel never exposes raw settings
+ * values (criterion 8 / FN-02). There is no "Run backup" button: the
+ * backup itself is an operator procedure (docs/runbooks/logical-backup-drill.md);
+ * this screen proves the arrangement and the drill, it does not claim to
+ * perform one.
  */
 import { useCallback, useEffect, useState } from "react"
 import { Layout } from "@/components/Layout"
-import {Alert, Button, EmptyState, LoadingRegion, PageHeader, SectionCard, RetryableAlert, TableSkeleton} from "@/components/ui"
+import {Alert, Button, EmptyState, LoadingRegion, PageHeader, SectionCard, RetryableAlert, StatusPill} from "@/components/ui"
 import { useAuth } from "@/context/AuthContext"
-import { useTenant } from "@/context/TenantContext"
-import api, { getClientIdBySlug, errorMessage } from "@/lib/api"
+import api, { errorMessage } from "@/lib/api"
+
+type LastDrill = { at: string | null; target: string | null; result: string | null } | null
+type BackupBlock = {
+  configured: boolean
+  schedule: string
+  last_success_at: string | null
+  stale: boolean | null
+  last_drill: LastDrill
+}
 
 export default function BackupRestore() {
   const { user } = useAuth()
-  const { tenant } = useTenant()
-  const [clientId, setClientId] = useState<number | null>(null)
+  const canView = user?.role === "SuperAdmin"
 
-  const canWrite = user?.role === "SuperAdmin"
-  const [status, setStatus] = useState({ lastBackup: "—", restoreReady: false, verified: false })
+  const [backup, setBackup] = useState<BackupBlock | null>(null)
+  const [warnings, setWarnings] = useState<{ code: string; message: string }[]>([])
+  const [checkedAt, setCheckedAt] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
-  const [saving, setSaving] = useState(false)
   const [notice, setNotice] = useState("")
-  const [actionError, setActionError] = useState("")
   const [error, setError] = useState<unknown | null>(null)
 
   const load = useCallback(async () => {
-    if (!canWrite) { setLoading(false); return }
+    if (!canView) { setLoading(false); return }
     setLoading(true); setError(null); setNotice("")
-    const id = await getClientIdBySlug()
-    setClientId(id)
-    if (id === null) {
-      setError("Could not resolve the company. Check the server connection and retry.");
-      setLoading(false);
-      return;
-    }
     try {
-      // Read client settings for backup markers; real endpoint verified by existing settings
-      const { data } = await api.get(`/onboarding-portal/clients/${id}/settings`)
-      const map: Record<string, string> = {}
-      for (const s of data || []) (map as any)[s.key] = s.value
-      setStatus({
-        lastBackup: map["backup_last_run"] || "—",
-        restoreReady: map["backup_restore_ready"] === "1",
-        verified: map["backup_verified"] === "1",
-      })
+      const { data } = await api.get("/admin/status")
+      setBackup(data?.backup ?? null)
+      setWarnings(Array.isArray(data?.warnings) ? data.warnings : [])
+      setCheckedAt(data?.checked_at ?? null)
     } catch (e) { setError(e) } finally { setLoading(false) }
-  }, [canWrite])
+  }, [canView])
 
   useEffect(() => { load() }, [load])
 
-  const verify = async () => {
-    if (!clientId) {
-      setError("Could not resolve the company. Check the server connection and retry.")
-      return
-    }
-    if (clientId === null) return
-
-    setSaving(true); setNotice(""); setActionError("")
-    try {
-      await api.put(`/onboarding-portal/clients/${clientId}/settings/backup_verified`, { value: "1" })
-      await load()
-      setNotice("Backup verification recorded.")
-    } catch (e) { setActionError(errorMessage(e, "The action could not be completed.")) } finally { setSaving(false) }
-  }
-
-  if (!canWrite) return <Layout><EmptyState title="Not visible for your role" description={`This screen requires SuperAdmin; your role is ${user?.role || "unknown"}.`} /></Layout>
+  if (!canView) return <Layout><EmptyState title="Not visible for your role" description={`This screen requires SuperAdmin; your role is ${user?.role || "unknown"}.`} /></Layout>
 
   if (loading) return <Layout><LoadingRegion label="Backup & Restore">Loading backup status…</LoadingRegion></Layout>
-  if (error && !clientId) {
-    return (
-      <Layout>
-        <SectionCard compact title="Company not resolved" description="Could not resolve the company. Check the server connection and retry.">
-          <EmptyState title="Could not resolve the company" description="Could not resolve the company. Check the server connection and retry." />
-          <div className="mt-4">
-            <Button onClick={() => load()}>Retry</Button>
-          </div>
-        </SectionCard>
-      </Layout>
-    )
-  }
+
+  const drill = backup?.last_drill ?? null
+  const backupWarnings = warnings.filter((w) => w.code === "backup_not_configured" || w.code === "backup_stale")
+
   return (
     <Layout>
-    <PageHeader compact title="Backup & Restore" description="AD-08 · verification screen relying on AD-07 audit + AD-04 RBAC; no fabricated backup sources." />
+      <PageHeader compact title="Backup & Restore" description="Wave7 · backup arrangement + last proven restore drill from GET /admin/status. No settings are read or shown." />
       <div className="max-w-3xl mx-auto px-6 py-10 space-y-8">
         {notice && <Alert tone="success">{notice}</Alert>}
-        {actionError && <Alert tone="error">{actionError}</Alert>}
-        {!!error && <RetryableAlert err={error} title="The backup & restore could not be read." fallback="The backup & restore could not be read." onRetry={load} />}
+        {!!error && <RetryableAlert err={error} title="The backup status could not be read." fallback="The backup status could not be read." onRetry={load} />}
 
-        <SectionCard compact title="Backup status" description="Evidence from /clients/:slug/settings (verified endpoint) + audit chain.">
+        <SectionCard compact title="Backup arrangement" description="Operator-arranged backups, reported by the status endpoint (read-only).">
           <div className="grid sm:grid-cols-3 gap-4 text-sm">
-            <div><div className="text-xs text-fg-muted">Last backup</div><div className="font-semibold">{status.lastBackup}</div></div>
-            <div><div className="text-xs text-fg-muted">Restore ready</div><div className="font-semibold">{status.restoreReady ? "Yes" : "No"}</div></div>
-            <div><div className="text-xs text-fg-muted">Verified (AD-08)</div><div className="font-semibold">{status.verified ? "Yes" : "Pending"}</div></div>
+            <div><div className="text-xs text-fg-muted">Configured</div><div className="font-semibold">{backup?.configured ? "Yes" : "No"}</div></div>
+            <div><div className="text-xs text-fg-muted">Schedule</div><div className="font-semibold">{backup?.schedule ?? "—"}</div></div>
+            <div><div className="text-xs text-fg-muted">Last success</div><div className="font-semibold">{backup?.last_success_at ?? "—"}</div></div>
           </div>
-          <div className="mt-4">
-            <Button onClick={verify} disabled={!canWrite || saving || !clientId}>{saving ? "Recording…" : "Record verification (audit)"}</Button>
+          <div className="mt-3 flex items-center gap-2">
+            <span className="text-xs text-fg-muted">Freshness</span>
+            {backup?.stale == null ? <StatusPill status="Unknown" /> : backup.stale ? <StatusPill status="Stale" /> : <StatusPill status="Fresh" />}
+          </div>
+          {backupWarnings.map((w) => <Alert tone="warning" key={w.code}>{w.message}</Alert>)}
+        </SectionCard>
+
+        <SectionCard compact title="Last proven restore drill" description="Timestamp + disposable target + result. A drill that was never recorded is shown as none — never invented.">
+          {drill ? (
+            <div className="grid sm:grid-cols-3 gap-4 text-sm">
+              <div><div className="text-xs text-fg-muted">When</div><div className="font-semibold">{drill.at ?? "—"}</div></div>
+              <div><div className="text-xs text-fg-muted">Target</div><div className="font-semibold break-all">{drill.target ?? "—"}</div></div>
+              <div><div className="text-xs text-fg-muted">Result</div><div className="font-semibold">{drill.result ?? "—"}</div></div>
+            </div>
+          ) : (
+            <EmptyState title="No restore drill recorded" description="Run the drill in docs/runbooks/logical-backup-drill.md against a disposable database, then record BACKUP_LAST_DRILL_* so this panel can prove it." />
+          )}
+        </SectionCard>
+
+        <SectionCard compact title="Operator procedure" description="Backups and restores run outside the app (the status endpoint is read-only by design).">
+          <ol className="list-decimal ml-5 space-y-1 text-sm text-fg-muted">
+            <li>Dump: <code className="font-mono">cd backend &amp;&amp; python -m scripts.backup_logical --out &lt;artifact&gt;</code></li>
+            <li>Restore into an <em>empty</em> database (exact commands in the runbook), then <code className="font-mono">python -m scripts.migrate status</code> on it.</li>
+            <li>Record the drill (<code className="font-mono">BACKUP_LAST_DRILL_AT / _TARGET / _RESULT</code>) — this panel proves it.</li>
+          </ol>
+          <div className="mt-4 flex items-center gap-2">
+            <Button variant="secondary" onClick={async () => { await load(); setNotice("Backup status refreshed.") }}>Refresh status</Button>
+            {checkedAt && <span className="text-xs text-fg-muted">Checked at {checkedAt}</span>}
           </div>
         </SectionCard>
 
-        <div className="text-xs text-fg-muted">AD-08 · depends AD-04 + AD-07; feeds AD-09 (retention) · no invented backup vendors or SOC-2 claims.</div>
+        <div className="text-xs text-fg-muted">Wave7 · backup status + drill evidence from /admin/status; no settings values are read or rendered.</div>
       </div>
     </Layout>
   )

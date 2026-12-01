@@ -11,6 +11,100 @@ import { Input,Alert, Button, EmptyState, LoadingRegion, PageHeader, SectionCard
 import { useAuth } from "@/context/AuthContext"
 import api, { getClientIdBySlug, errorMessage } from "@/lib/api"
 
+type AuditRow = {
+  id: number
+  actor_name?: string | null
+  action: string
+  entity_type: string
+  entity_id?: number | null
+  created_at?: string | null
+}
+
+function AuditTrailSection() {
+  const [rows, setRows] = useState<AuditRow[] | null>(null)
+  const [denied, setDenied] = useState(false)
+  const [failed, setFailed] = useState<unknown | null>(null)
+  const [chain, setChain] = useState<{ verified: boolean; checked_entries: number; head: string | null } | null>(null)
+  const [chainError, setChainError] = useState<string | null>(null)
+  const [busy, setBusy] = useState(true)
+
+  const load = useCallback(async () => {
+    setBusy(true)
+    setFailed(null)
+    setDenied(false)
+    try {
+      const { data } = await api.get("/admin/audit/?limit=25")
+      setRows(data)
+    } catch (e: any) {
+      // FN-07: an unauthorised or anonymous caller gets 403 here (the
+      // backend requires ADMIN_ROLES) — the section names the reason
+      // instead of silently listing nothing.
+      if (e?.response?.status === 403) {
+        setDenied(true)
+        setRows(null)
+      } else {
+        setFailed(e)
+      }
+    } finally {
+      setBusy(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    void load()
+  }, [load])
+
+  const verifyChain = async () => {
+    setChainError(null)
+    try {
+      const { data } = await api.get("/admin/audit/verify")
+      setChain({ verified: data.verified, checked_entries: data.checked_entries, head: data.head })
+    } catch (e) {
+      setChainError(errorMessage(e, "The chain could not be verified."))
+    }
+  }
+
+  return (
+    <SectionCard compact title="Audit trail" description="The 25 most recent recorded actions from the hash-chained trail (GET /admin/audit/*).">
+      {busy ? (
+        <LoadingRegion label="Audit trail"><TableSkeleton rows={4} cols={4} /></LoadingRegion>
+      ) : denied ? (
+        <EmptyState title="Not authorised" description="Your role cannot read the audit trail. It requires an admin role; anonymous and unauthorised callers get 403." />
+      ) : failed ? (
+        <RetryableAlert err={failed} title="The audit trail could not be read." fallback="The audit trail could not be read." onRetry={load} />
+      ) : (
+        <>
+          <div className="flex items-center gap-3 mb-3">
+            <Button variant="secondary" onClick={verifyChain}>Verify the chain</Button>
+            {chain && (
+              <p className="text-sm" role="status">
+                {chain.verified
+                  ? `Intact — ${chain.checked_entries} entries verified, head ${chain.head}.`
+                  : "Broken — investigate before trusting these rows."}
+              </p>
+            )}
+            {chainError && <p className="text-sm text-[var(--semantic-status-error)]">{chainError}</p>}
+          </div>
+          <ul className="divide-y divide-border text-sm">
+            {(rows || []).map((r) => (
+              <li key={r.id} className="py-2 flex flex-wrap gap-x-3 gap-y-1">
+                <span className="font-mono text-text-secondary">#{r.id}</span>
+                <span className="font-medium">{r.action}</span>
+                <span className="text-text-secondary">{r.entity_type}{r.entity_id != null ? ` ${r.entity_id}` : ""}</span>
+                {r.actor_name && <span className="text-text-secondary">by {r.actor_name}</span>}
+                {r.created_at && <span className="text-text-secondary ml-auto">{new Date(r.created_at).toLocaleString()}</span>}
+              </li>
+            ))}
+            {(rows || []).length === 0 && (
+              <li className="py-2 text-text-secondary">No audit rows yet.</li>
+            )}
+          </ul>
+        </>
+      )}
+    </SectionCard>
+  )
+}
+
 export default function HistoricalRecord() {
   const { user } = useAuth()
   const [clientId, setClientId] = useState<number | null>(null)
@@ -56,10 +150,12 @@ export default function HistoricalRecord() {
     } catch (e) { setActionError(errorMessage(e, "The correction note could not be saved.")) } finally { setSaving(false) }
   }
 
-  if (!canWrite) return <Layout><EmptyState title="Not visible for your role" description={`Historical corrections require SuperAdmin; your role is ${user?.role || "unknown"}.`} /></Layout>
-
   if (loading) return <Layout><LoadingRegion label="Historical Record"><TableSkeleton rows={4} cols={4} /></LoadingRegion></Layout>
 
+  // FN-07: the route admits SuperAdmin and HR (App.tsx); the correction
+  // form stays SuperAdmin-only, while the audit trail below is readable by
+  // either admin role and answers 403 to everyone else — including a direct
+  // API call with no admin bearer.
   return (
     <Layout>
       <PageHeader compact title="Historical Record + Controlled Correction" description="PY-05 · operator correction notes persist via /clients/:id/settings (SuperAdmin). The PY-05 record endpoint is not shipped; notes are stored, not applied to payroll records." />
@@ -67,6 +163,8 @@ export default function HistoricalRecord() {
         {notice && <Alert tone="success">{notice}</Alert>}
         {actionError && <Alert tone="error">{actionError}</Alert>}
         {!!error && <RetryableAlert err={error} title="The historical correction note could not be read." fallback="The historical correction note could not be read." onRetry={load} />}
+        {!canWrite && <EmptyState title="Corrections need SuperAdmin" description={`Correction notes require SuperAdmin; your role is ${user?.role || "unknown"}. The audit trail below is still available to admin roles.`} />}
+        {canWrite && (
         <SectionCard compact title="Record correction" description="Operator notes stored per tenant; persisted across refresh and re-login.">
           <div className="grid sm:grid-cols-2 gap-4">
             <div>
@@ -80,6 +178,8 @@ export default function HistoricalRecord() {
           </div>
           <Button onClick={save} disabled={!canWrite || saving || !clientId} className="mt-4">{saving ? "Saving…" : "Save correction"}</Button>
         </SectionCard>
+        )}
+        <AuditTrailSection />
         <div className="text-xs text-fg-muted">PY-05 · R3 · depends PY-04 + AD-07 · operator-noted changes only.</div>
       </div>
     </Layout>

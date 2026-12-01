@@ -297,7 +297,18 @@ export default function LeaveLedger() {
                   <Table
                     columns={[
                       { key: "date", header: "Date", accessor: (entry) => <span className="whitespace-nowrap">{fmtDateTime(entry.created_at)}</span> },
-                      { key: "type", header: "Entry type", accessor: (entry) => <StatusPill status={entry.entry_type} /> },
+                      {
+                        key: "type", header: "Entry type", accessor: (entry) => (
+                          <span className="inline-flex items-center gap-2">
+                            <StatusPill status={entry.entry_type} />
+                            {entry.reference_type === "manual_grant" && (
+                              <span className="text-xs font-medium text-violet-700 bg-violet-50 border border-violet-200 rounded px-1.5 py-0.5" title="Manual entitlement grant (FN-10): a flagged copy, not an automatic accrual">
+                                manual copy
+                              </span>
+                            )}
+                          </span>
+                        ),
+                      },
                       { key: "leavetype", header: "Leave type", accessor: (entry) => <span>{leaveTypeName(entry.leave_type_id)} <span className="text-xs text-text-secondary">({entry.entitlement_year})</span></span> },
                       { key: "days", header: "Days", accessor: (entry) => (
                         <span className={`num tabular-nums font-medium ${entry.signed_days < 0 ? "text-error-text" : entry.signed_days > 0 ? "text-success-text" : ""}`}>

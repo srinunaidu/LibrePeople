@@ -23,11 +23,11 @@ type TerminationWithProgress = Termination & {
 export default function Offboarding() {
   const { user } = useAuth()
   // Mirrors backend/app/api/v1/endpoints/offboarding.py: starting,
-  // completing and cancelling a termination (`:105/:141/:164`), checklist
-  // item updates (`:195`) and template creation (`:42`) are ADMIN_ROLES;
-  // Managers and Associates can READ terminations and progress
-  // (`:72/:93/:181→WORKFORCE_ROLES`) but see read-only cards. The template
-  // list itself (`:33→ADMIN_ROLES`) 403s below admin.
+  // recording the last day and cancelling a termination, checklist item
+  // updates and template creation are ADMIN_ROLES; Managers and Associates
+  // can READ terminations and progress (WORKFORCE_ROLES) but see
+  // read-only cards. The template list itself (ADMIN_ROLES) 403s below
+  // admin.
   const isAdmin = user?.role === "SuperAdmin" || user?.role === "HR"
   const [tasks, setTasks] = useState<OffboardingTask[]>([])
   const [employees, setEmployees] = useState<Employee[]>([])
@@ -285,12 +285,15 @@ export default function Offboarding() {
           title={selected ? `Exit checklist #${selected.id}` : "Exit checklist"}
           description={selected ? `For ${empName(selected.employee_id)}` : "Select a termination to view its checklist."}
           actions={
-            isAdmin && selected && selected.status !== "Completed" ? (
-              /* complete/cancel are ADMIN_ROLES (offboarding.py:141/164) */
+            isAdmin && selected && selected.status !== "Completed" && selected.status !== "Cancelled" ? (
+              /* last-day is the separated explicit action
+                 (POST /offboarding/terminations/{id}/last-day): it records
+                 the actor + timestamp and is the only path that flips the
+                 employee to a separated state. */
               <div className="flex items-center gap-2">
                 <Button variant="primary" size="sm" disabled={busy === "done"}
-                  onClick={() => act("done", () => api.post(`/offboarding/terminations/${selected.id}/complete`), "Termination completed")}>
-                  {busy === "done" ? "Completing…" : "Complete"}
+                  onClick={() => act("done", () => api.post(`/offboarding/terminations/${selected.id}/last-day`), "Last day recorded — employee separated")}>
+                  {busy === "done" ? "Recording…" : "Record last day"}
                 </Button>
                 <Button variant="secondary" size="sm" disabled={busy === "cancel"}
                   onClick={() => act("cancel", () => api.post(`/offboarding/terminations/${selected.id}/cancel`), "Termination cancelled")}>

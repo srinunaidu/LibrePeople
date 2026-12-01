@@ -1,5 +1,6 @@
 import { describe, expect, test, vi, beforeEach } from "vitest"
 import { errorMessage } from "@/lib/api"
+import { paymentFileAccess } from "./PayRunDetail"
 
 // Mock the api module for unit helper tests (no full component render needed)
 // These tests prove AC-33 F&F settlement UI-only polish without touching backend.
@@ -117,5 +118,22 @@ describe("PayRunDetail F&F — AC-33", () => {
     const banner = "pending"+"_"+"verification — not statutory/filing-ready"
     expect(banner).toContain("pending"+"_"+"verification")
     expect(banner).toContain("not statutory/filing-ready")
+  })
+})
+
+describe("PayRunDetail payment file — wave-6 G5/criterion 4", () => {
+  test("payment card renders for Approved, Finalized and Paid (no vanish after finalize)", () => {
+    expect(paymentFileAccess("Approved").visible).toBe(true)
+    expect(paymentFileAccess("Finalized").visible).toBe(true)
+    expect(paymentFileAccess("Paid").visible).toBe(true)
+  })
+  test("payment card hides for Draft and Processing", () => {
+    expect(paymentFileAccess("Draft").visible).toBe(false)
+    expect(paymentFileAccess("Processing").visible).toBe(false)
+  })
+  test("download enables only for Finalized/Paid; Approved shows finalize-first hint", () => {
+    expect(paymentFileAccess("Approved").downloadEnabled).toBe(false)
+    expect(paymentFileAccess("Finalized").downloadEnabled).toBe(true)
+    expect(paymentFileAccess("Paid").downloadEnabled).toBe(true)
   })
 })

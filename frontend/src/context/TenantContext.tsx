@@ -261,6 +261,12 @@ export function TenantProvider({ children }: { children: ReactNode }) {
   const [tenant, setTenant] = useState<TenantInfo | null>(null)
   const [loading, setLoading] = useState(true)
   const [themeError, setThemeError] = useState<string | null>(null)
+  // document.title follows the configured company (§5.1): display name when
+  // set, registry name otherwise. A separate effect (not only the fetch
+  // below) so a tenant switch updates the title without a reload.
+  useEffect(() => {
+    document.title = tenant?.name ? `${tenant.name} — LibrePeople` : "LibrePeople"
+  }, [tenant?.name])
   useEffect(() => {
     // Single company: branding + locale come from the install's org record.
     api
@@ -268,7 +274,10 @@ export function TenantProvider({ children }: { children: ReactNode }) {
       .then((r) => {
         const found = r.data
         if (!found) {
-          setThemeError("Could not load company branding. Using default LibrePeople branding.")
+          // Missing company: silent at the shell level (no themeError).
+          // Home-level handling (Dashboard) shows the setup checklist or
+          // plain sentence per role. Keep the fetch itself unchanged.
+          setTenant(null)
           setLoading(false)
           return
         }
@@ -285,7 +294,9 @@ export function TenantProvider({ children }: { children: ReactNode }) {
         }
         setTenant({
           slug: found.slug,
-          name: found.name,
+          // Prefer the configured display name, registry name otherwise
+          // (§5.1); the title effect above reflects whichever is set.
+          name: found.display_name || found.name,
           primary_color: found.primary_color,
           secondary_color: found.secondary_color,
           logo_url: found.logo_url,
@@ -315,10 +326,11 @@ export function TenantProvider({ children }: { children: ReactNode }) {
               `Using default LibrePeople branding.`
           )
         }
-        document.title = `${found.name} — LibrePeople`
       })
       .catch(() => {
-        setThemeError("Could not load company branding. Using default LibrePeople branding.")
+        // Unreachable company: silent at the shell level (no themeError).
+        // Home-level handling (Dashboard) covers the missing-company copy.
+        setTenant(null)
       })
       .finally(() => setLoading(false))
   }, [])

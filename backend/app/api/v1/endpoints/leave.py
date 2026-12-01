@@ -24,7 +24,7 @@ from app.api.deps import (
 )
 from app.core.tenancy import tenant_matches
 from app.core.audit import record_audit
-from app.core.errors import conflict, validation
+from app.core.errors import conflict, forbidden, validation
 from app.core.visibility import (
     ensure_can_view_employee,
     ensure_can_view_employee_or_403,
@@ -33,6 +33,7 @@ from app.core.visibility import (
 from app.crud import crud_leave as crud
 from app.crud.crud_employee import get_employee
 from app.jobs.queue import JobQueueService
+from app.models.approval import ApprovalSubject
 from app.models.job_queue import JobType
 from app.models.user import User
 from app.schemas.leave import (
@@ -40,6 +41,7 @@ from app.schemas.leave import (
     AccrualRunRequest,
     EntitlementCreate,
     LeaveBalanceOut,
+    LeaveDecisionIn,
     LeaveLedgerEntryOut,
     LeavePayrollInputOut,
     LeaveReconciliationOut,
@@ -49,8 +51,11 @@ from app.schemas.leave import (
     LeaveTypeCreate,
     LeaveTypeOut,
     LeaveTypeUpdate,
+    ManualGrantCreate,
+    ManualGrantOut,
 )
 from app.services import leave as ledger
+from app.services import approval as approvals
 from app.services import notifications as notify
 
 router = APIRouter()
@@ -362,8 +367,21 @@ def create_request(
         raise HTTPException(status_code=404, detail="Employee not found")
     try:
         request = crud.create_request(db, payload)
+    except crud.OverlappingRequest as exc:
+        raise conflict("leave_overlap", str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    # Every request is born with its shared decision row (one queue, §5.7):
+    # the approve/reject endpoints decide through it, never on their own.
+    approval = approvals.get_or_create_approval(
+        db,
+        ApprovalSubject.LEAVE_REQUEST,
+        request.id,
+        requester_id=current_user.id,
+        tenant_id=tenant_id_for(db),
+    )
+    request.approval_id = approval.id
+    db.add(request)
     record_audit(db, current_user, "create_leave_request", "LeaveRequest", request.id)
     # The requester gets a receipt: their request is in the queue. Looked up
     # through the linked login, so an employee without one simply gets none.
@@ -373,47 +391,67 @@ def create_request(
                   f"{request.end_date.isoformat()} is pending approval.",
                   request.id)
     db.commit()
+    db.refresh(request)
     return request
 
 
 @router.post("/requests/{request_id}/approve", response_model=LeaveRequestOut, operation_id="leaveApproveRequest")
 def approve_request(
     request_id: int,
+    payload: LeaveDecisionIn | None = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_roles(*MANAGER_ROLES)),
 ) -> Any:
+    """Approve a leave request through the shared approval record (FN-01).
+
+    The hardcoded per-module path is gone: the pending shared row is
+    resolved and decided via the approval service, which enforces
+    manager-line/HR/delegation authority (403 fail-closed), applies the
+    balance exactly once, and commits the queue row and the request
+    together. Deciding without a pending shared row is refused (422).
+    """
+    from app.core.errors import ApiError, ErrorCategory
+
     request = crud.get_request(db, request_id)
     if not request:
         raise HTTPException(status_code=404, detail="Leave request not found")
-    # A manager approves the leave of their own reporting line and nothing
-    # else. Without this the widened manager role would let a manager decide
-    # leave for anybody in the tenant.
-    ensure_can_view_employee_or_403(db, current_user, request.employee_id)
-    if request.status != "Pending":
-        raise HTTPException(status_code=400, detail="Only pending requests can be approved")
+    # Authority is the shared rule (manager line, HR, or active
+    # delegation): a manager outside the reporting line fails here, while
+    # a delegate with no reporting line still passes — visibility alone
+    # would wrongly refuse the delegate.
     try:
-        request = crud.decide_request(
-            db, request, approved=True, decided_by=current_user.id
+        approvals.check_authority(db, current_user, request.employee_id)
+    except approvals.NotAuthorized as exc:
+        raise forbidden(str(exc))
+    # Idempotent replay: an already-approved request returns its state
+    # without touching the ledger again (balance-apply-once).
+    if request.status == "Approved":
+        return request
+    approval = approvals.get_pending_approval(
+        db, ApprovalSubject.LEAVE_REQUEST, request.id
+    )
+    if approval is None:
+        # Self-heal for pre-queue rows that missed the backfill; anything
+        # already decided without a pending row is not approved here.
+        if request.status == "Pending":
+            approval = approvals.get_or_create_approval(
+                db, ApprovalSubject.LEAVE_REQUEST, request.id,
+                requester_id=current_user.id, tenant_id=tenant_id_for(db),
+            )
+            request.approval_id = approval.id
+            db.add(request)
+        else:
+            raise validation(
+                "approval_required",
+                "no pending approval for this request: submit it before deciding",
+            )
+    try:
+        decided, _ = approvals.decide(
+            db, approval, approved=True, user=current_user,
+            note=(payload.note if payload else None),
         )
-    except ledger.NoLeaveBalance as exc:
-        # The days would be taken from nobody. The refusal is in the audit
-        # trail, so the gap is visible rather than silent.
-        record_audit(
-            db,
-            current_user,
-            "leave_approval_without_entitlement",
-            "LeaveRequest",
-            request.id,
-            details=(
-                f"No leave balance exists for employee {request.employee_id}, "
-                f"leave type {request.leave_type_id}, year {request.start_date.year}. "
-                f"The approval was refused and {request.working_days} day(s) "
-                f"were not taken."
-            ),
-        )
-        db.commit()
-        raise conflict("leave_no_entitlement", str(exc))
-    except ledger.InsufficientLeaveBalance as exc:
+    except approvals._InsufficientBalance as exc:
+        # The days do not exist: 403 insufficient-balance (criterion 2).
         record_audit(
             db,
             current_user,
@@ -423,7 +461,34 @@ def approve_request(
             details=str(exc),
         )
         db.commit()
-        raise conflict("leave_insufficient_balance", str(exc))
+        raise ApiError(
+            "leave_insufficient_balance", str(exc),
+            category=ErrorCategory.PERMISSION,
+        )
+    except approvals.InvalidApprovalTransition as exc:
+        if "no leave balance" in str(exc).lower():
+            # The days would be taken from nobody. The refusal is in the audit
+            # trail, so the gap is visible rather than silent.
+            record_audit(
+                db,
+                current_user,
+                "leave_approval_without_entitlement",
+                "LeaveRequest",
+                request.id,
+                details=(
+                    f"No leave balance exists for employee {request.employee_id}, "
+                    f"leave type {request.leave_type_id}, year {request.start_date.year}. "
+                    f"The approval was refused and {request.working_days} day(s) "
+                    f"were not taken."
+                ),
+            )
+            db.commit()
+            raise conflict("leave_no_entitlement", str(exc))
+        raise conflict("invalid_state_transition", str(exc))
+    except approvals.ApprovalError as exc:
+        raise validation("approval_error", str(exc))
+    request.approval_id = decided.id
+    db.add(request)
     record_audit(db, current_user, "approve_leave_request", "LeaveRequest", request.id)
     # Decided, so the requester hears the outcome. A refusal above raises
     # before this line, which is what keeps refusals silent.
@@ -433,23 +498,60 @@ def approve_request(
                   f"{request.end_date.isoformat()} was approved.",
                   request.id)
     db.commit()
+    db.refresh(request)
     return request
 
 
 @router.post("/requests/{request_id}/reject", response_model=LeaveRequestOut, operation_id="leaveRejectRequest")
 def reject_request(
     request_id: int,
+    payload: LeaveDecisionIn | None = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_roles(*MANAGER_ROLES)),
 ) -> Any:
+    """Reject a leave request through the shared approval record (FN-01).
+
+    Same re-routing as approval; a note is mandatory on rejection and is
+    stored on the shared record.
+    """
     request = crud.get_request(db, request_id)
     if not request:
         raise HTTPException(status_code=404, detail="Leave request not found")
-    # The same reporting-line scope as the approval above.
-    ensure_can_view_employee_or_403(db, current_user, request.employee_id)
-    if request.status != "Pending":
-        raise HTTPException(status_code=400, detail="Only pending requests can be rejected")
-    request = crud.decide_request(db, request, approved=False, decided_by=current_user.id)
+    try:
+        approvals.check_authority(db, current_user, request.employee_id)
+    except approvals.NotAuthorized as exc:
+        raise forbidden(str(exc))
+    if request.status == "Rejected":
+        return request
+    approval = approvals.get_pending_approval(
+        db, ApprovalSubject.LEAVE_REQUEST, request.id
+    )
+    if approval is None:
+        if request.status == "Pending":
+            approval = approvals.get_or_create_approval(
+                db, ApprovalSubject.LEAVE_REQUEST, request.id,
+                requester_id=current_user.id, tenant_id=tenant_id_for(db),
+            )
+            request.approval_id = approval.id
+            db.add(request)
+        else:
+            raise validation(
+                "approval_required",
+                "no pending approval for this request",
+            )
+    try:
+        decided, _ = approvals.decide(
+            db, approval, approved=False, user=current_user,
+            note=(payload.note if payload else None),
+        )
+    except approvals.NoteRequired as exc:
+        raise validation("approval_note_required", str(exc))
+    except approvals.InvalidApprovalTransition as exc:
+        raise conflict("invalid_state_transition", str(exc))
+    except approvals.ApprovalError as exc:
+        raise validation("approval_error", str(exc))
+    request.approval_id = decided.id
+    db.add(request)
     record_audit(db, current_user, "reject_leave_request", "LeaveRequest", request.id)
     _notify_leave(db, request.employee_id, "warning", "leave",
                   f"Leave request #{request.id} rejected",
@@ -457,6 +559,7 @@ def reject_request(
                   f"{request.end_date.isoformat()} was rejected.",
                   request.id)
     db.commit()
+    db.refresh(request)
     return request
 
 
@@ -466,15 +569,122 @@ def cancel_request(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_roles(*WORKFORCE_ROLES)),
 ) -> Any:
+    """Cancel a leave request under the cancel matrix.
+
+    * Pending: the requester may cancel their own request (HR may cancel
+      any pending request);
+    * Approved: HR role only, and the cancellation is written as an audited
+      cancel entry (the usage reversal plus an explicit audit row);
+    * anything else is refused (403), and a non-pending/non-approved state
+      is a 409.
+    """
     request = crud.get_request(db, request_id)
     if not request:
         raise HTTPException(status_code=404, detail="Leave request not found")
     ensure_can_view_employee(db, current_user, request.employee_id)
+    is_owner = bool(
+        current_user.employee_id
+        and current_user.employee_id == request.employee_id
+    )
+    is_hr = current_user.role in ADMIN_ROLES
+    allow_approved = False
+    if request.status == "Pending":
+        if not (is_owner or is_hr):
+            raise forbidden("only the requester or HR may cancel a pending request")
+    elif request.status == "Approved":
+        if not is_hr:
+            raise forbidden("only HR may cancel an approved request")
+        allow_approved = True
     try:
-        request = crud.cancel_request(db, request, cancelled_by=current_user.id)
+        request = crud.cancel_request(
+            db, request, cancelled_by=current_user.id, allow_approved=allow_approved
+        )
     except ledger.LedgerError as exc:
         db.rollback()
         raise conflict("leave_invalid_state_transition", str(exc))
+    if allow_approved:
+        # Audited cancel entry: the reversal row is the ledger history, and
+        # this audit row is the who/when beside it.
+        record_audit(
+            db,
+            current_user,
+            "cancel_approved_leave_request",
+            "LeaveRequest",
+            request.id,
+            details=(
+                f"HR cancellation of approved request {request.id}: usage "
+                f"reversed for employee {request.employee_id}."
+            ),
+        )
     record_audit(db, current_user, "cancel_leave_request", "LeaveRequest", request.id)
     db.commit()
+    db.refresh(request)
     return request
+
+
+@router.post(
+    "/entitlements/manual-grant",
+    response_model=ManualGrantOut,
+    status_code=201,
+    operation_id="leaveCreateManualGrant",
+)
+def manual_grant(
+    payload: ManualGrantCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles(*ADMIN_ROLES)),
+) -> Any:
+    """Grant leave days as a manual ledger copy (FN-10).
+
+    The only grant path in this tier — no accrual job or scheduler runs.
+    The grant is flagged ``manual`` (reference type ``manual_grant``) so
+    the ledger shows it as a manual copy beside policy accruals.
+    """
+    if not get_employee(db, payload.employee_id):
+        raise HTTPException(status_code=404, detail="Employee not found")
+    if not crud.get_leave_type(db, payload.leave_type_id):
+        raise HTTPException(status_code=404, detail="Leave type not found")
+    try:
+        entry = crud.manual_grant(
+            db,
+            employee_id=payload.employee_id,
+            leave_type_id=payload.leave_type_id,
+            entitlement_year=payload.entitlement_year,
+            days=payload.days,
+            created_by=current_user.id,
+            description=payload.description,
+        )
+    except ledger.LedgerError as exc:
+        raise validation("manual_grant_invalid", str(exc))
+    record_audit(
+        db,
+        current_user,
+        "manual_grant_leave",
+        "LeaveLedger",
+        entry.id,
+        details=(
+            f"Manual grant (FN-10) of {payload.days} day(s) to employee "
+            f"{payload.employee_id} for leave type {payload.leave_type_id} "
+            f"in {payload.entitlement_year}."
+        ),
+    )
+    db.commit()
+    db.refresh(entry)
+    balance = ledger.find_balance(
+        db, payload.employee_id, payload.leave_type_id, payload.entitlement_year
+    )
+    running = float(ledger.derived_available_days(db, balance)) if balance else 0.0
+    return ManualGrantOut(
+        id=entry.id,
+        balance_id=entry.balance_id,
+        employee_id=entry.employee_id,
+        leave_type_id=entry.leave_type_id,
+        entitlement_year=entry.entitlement_year,
+        entry_type=entry.entry_type.value,
+        signed_days=float(entry.signed_days),
+        reference_type=entry.reference_type,
+        reference_id=entry.reference_id,
+        description=entry.description,
+        created_at=entry.created_at,
+        running_balance=running,
+        source="manual",
+    )

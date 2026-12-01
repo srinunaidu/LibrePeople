@@ -117,6 +117,11 @@ class Timesheet(Base):
     submitted_at: Mapped[DateTime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     approved_by: Mapped[int | None] = mapped_column(Integer, ForeignKey("users.id"), nullable=True)
     approved_at: Mapped[DateTime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # The shared approval row driving this timesheet (one queue, §5.7).
+    # Nullable so pre-queue rows backfill rather than break. No status
+    # semantics change: Draft/Submitted/Approved keep their meaning.
+    # Logical FK (no DB constraint) — see LeaveRequest.approval_id.
+    approval_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     created_at: Mapped[DateTime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[DateTime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
@@ -156,6 +161,18 @@ class TimeCorrectionRequest(Base):
         Integer, ForeignKey("users.id"), nullable=True
     )
     decided_at: Mapped[DateTime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # The note the decider left (required on rejection). Kept beside the
+    # decision so the history shows why, not just what.
+    decision_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Immutable snapshot of the entry before the approval applied the
+    # requested times: orig values are never overwritten, the correction
+    # preserves history.
+    original_clock_in: Mapped[DateTime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    original_clock_out: Mapped[DateTime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     created_at: Mapped[DateTime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[DateTime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()

@@ -1,4 +1,5 @@
 from sqlalchemy import (
+    Boolean,
     String,
     Integer,
     Date,
@@ -7,6 +8,7 @@ from sqlalchemy import (
     Text,
     Identity,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.sql import func
@@ -24,6 +26,17 @@ class OnboardingTask(Base):
     assigned_to: Mapped[str | None] = mapped_column(String(100), nullable=True)
     due_date: Mapped[Date | None] = mapped_column(Date, nullable=True)
     status: Mapped[str] = mapped_column(String(20), default="Pending")  # Pending, InProgress, Completed
+    #: Concrete completion flag (wave7 hire lane). The ``status`` string
+    #: stays for history, but completion is this boolean: it defaults to
+    #: false on every created task and flips only when the task is marked
+    #: Completed, together with who did it and when.
+    is_completed: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("0")
+    )
+    completed_by: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    completed_at: Mapped[DateTime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     created_at: Mapped[DateTime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     employee = relationship("Employee")

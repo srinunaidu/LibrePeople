@@ -52,6 +52,15 @@ export default function Login() {
     setError(null)
     try {
       const res = await api.post("/auth/login", { username, password })
+      // MFA-required login (HTTP 202): the server issued a challenge token,
+      // not a session. The second factor is collected on /mfa; no session
+      // is stored here, so a login without the challenge goes nowhere.
+      if (res.status === 202 && res.data?.mfa_required === true) {
+        sessionStorage.setItem("karmathy_mfa_token", res.data.mfa_token || "")
+        sessionStorage.setItem("karmathy_mfa_username", res.data.username || username)
+        navigate("/mfa", { replace: true })
+        return
+      }
       localStorage.setItem("karmathy_token", res.data.access_token)
       const mustChange = res.data.must_change_password === true
       login(

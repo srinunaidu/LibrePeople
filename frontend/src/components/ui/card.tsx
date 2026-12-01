@@ -11,7 +11,7 @@ export function Card({ className, padded = true, hover = false, raised = false, 
   return (
     <div
       className={cn(
-        "mk-card card",
+        "card",
         padded && "p-5",
         hover && "mk-reveal",
         raised && "shadow-lg",
@@ -40,7 +40,7 @@ export function SectionCard({
   compact?: boolean
 }) {
   return (
-    <section className={cn("mk-card card overflow-hidden", className)}>
+    <section className={cn("card overflow-hidden", className)}>
       <header
         className={`flex items-start ${compact ? "gap-2" : "gap-3"} ${compact ? "px-4 py-2.5" : "px-5 py-4"} border-b border-border-subtle`}
       >

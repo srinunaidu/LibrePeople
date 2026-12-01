@@ -57,7 +57,7 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
         <div
           role="alert"
           aria-live="polite"
-          className="mk-card p-8 text-center border border-error-border bg-error-light"
+          className="card p-8 text-center border border-error-border bg-error-light"
         >
           <span className="icon-tile icon-tile-rose mx-auto mb-4" aria-hidden="true">
             <svg

@@ -38,11 +38,13 @@ import pyotp  # noqa: E402
 from app.main import app  # noqa: E402
 from app.core.database import Base, engine, SessionLocal  # noqa: E402
 from app.models.user import User  # noqa: E402
-from app.core.security import get_password_hash  # noqa: E402
+from app.core.security import encrypt_secret, get_password_hash  # noqa: E402
+from app.core.mfa import generate_totp_secret  # noqa: E402
 
 Base.metadata.create_all(bind=engine)
 db = SessionLocal()
 PASSWORD = "AdminPass12345!"
+_SA_ENROLLED_SECRET = generate_totp_secret()
 db.add(User(username="sa_unenrolled", email="sa_unenrolled@example.test",
             hashed_password=get_password_hash(PASSWORD), role="SuperAdmin",
             is_active=True, password_changed_at=datetime.now(timezone.utc)))
@@ -52,6 +54,7 @@ db.add(User(username="hr_unenrolled", email="hr_unenrolled@example.test",
 db.add(User(username="sa_enrolled", email="sa_enrolled@example.test",
             hashed_password=get_password_hash(PASSWORD), role="SuperAdmin",
             is_active=True, mfa_enabled=True,
+            mfa_secret_hash=encrypt_secret(_SA_ENROLLED_SECRET),
             password_changed_at=datetime.now(timezone.utc)))
 db.add(User(username="mgr_unenrolled", email="mgr_unenrolled@example.test",
             hashed_password=get_password_hash(PASSWORD), role="Manager",
@@ -78,8 +81,24 @@ def api(path):
     return f"/api/v1{path}"
 
 
+#: Fixture TOTP secrets for accounts that enrolled a real second factor.
+#: Their logins answer 202 mfa_required (access/refresh None, challenge-only)
+#: and finish at POST /auth/mfa/challenge.
+_CHALLENGE_SECRETS = {"sa_enrolled": _SA_ENROLLED_SECRET}
+
+
 def _login(username):
     r = client.post(api("/auth/login"), json={"username": username, "password": PASSWORD})
+    if r.status_code == 202 and r.json().get("mfa_required"):
+        secret = _CHALLENGE_SECRETS.get(username)
+        assert secret is not None, f"no fixture TOTP secret for {username}"
+        assert r.json().get("access_token") is None, "challenge must carry no session token"
+        assert r.json().get("refresh_token") is None, "challenge must carry no refresh token"
+        assert r.json().get("mfa_token"), "challenge-only: mfa_token required"
+        r = client.post(
+            api("/auth/mfa/challenge"),
+            json={"mfa_token": r.json()["mfa_token"], "totp_code": pyotp.TOTP(secret).now()},
+        )
     assert r.status_code == 200, f"login failed for {username}: {r.text[:200]}"
     return {"Authorization": f"Bearer {r.json()['access_token']}"}
 
@@ -137,6 +156,13 @@ def test_enroll_confirm_then_privileged_reachable():
 
 
 def test_enrolled_superadmin_reachable():
+    # The enrolled login is a 202 redirect, not a session: access/refresh are
+    # None and only the challenge token is issued (verified in _login).
+    r = client.post(api("/auth/login"), json={"username": "sa_enrolled", "password": PASSWORD})
+    assert r.status_code == 202, r.text[:200]
+    assert r.json().get("mfa_required") is True
+    assert r.json().get("access_token") is None and r.json().get("refresh_token") is None
+    assert r.json().get("mfa_token")
     r = client.get(api("/auth/users"), headers=_login("sa_enrolled"))
     assert r.status_code == 200, r.text[:200]
 

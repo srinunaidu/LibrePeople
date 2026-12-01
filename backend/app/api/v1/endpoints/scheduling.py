@@ -31,6 +31,8 @@ from app.schemas.scheduling import (
     RosterEntryCreate,
     RosterEntryOut,
     RosterEntryUpdate,
+    ManualRosterSaveRequest,
+    ManualRosterSaveResponse,
     AvailabilityResponse,
     RosterGenerate,
     RosterGenerateRequest,
@@ -55,10 +57,13 @@ from app.services.scheduling import (
     get_availability,
     get_draft_roster,
     get_roster_attendance,
+    is_solver_available,
     list_roster_versions,
     get_roster_version,
     compare_versions,
+    manual_save_roster,
     publish_roster,
+    solver_absent_empty_state,
 )
 
 router = APIRouter()
@@ -199,6 +204,45 @@ def update_roster_entry(
     return entry
 
 
+@router.post("/roster/manual-save", response_model=ManualRosterSaveResponse, status_code=201, operation_id="schedulingManualSaveRoster")
+def manual_save_roster_endpoint(
+    payload: ManualRosterSaveRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles(*MANAGER_ROLES)),
+) -> Any:
+    """Save a manually entered roster when the solver is absent.
+
+    No solver output is fabricated: the rows the manager entered are
+    stored as Scheduled, and a manual draft version records them for the
+    usual review/publish flow. Exact duplicates are skipped so a retry
+    never doubles the roster.
+    """
+    if payload.period_end < payload.period_start:
+        raise HTTPException(status_code=400, detail="period_end must be after period_start")
+    if not payload.entries:
+        raise HTTPException(status_code=400, detail="no roster entries to save")
+    for item in payload.entries:
+        if not get_employee(db, item.employee_id):
+            raise HTTPException(
+                status_code=404, detail=f"Employee {item.employee_id} not found"
+            )
+        if item.work_date < payload.period_start or item.work_date > payload.period_end:
+            raise HTTPException(
+                status_code=400,
+                detail=f"entry for employee {item.employee_id} falls outside the period",
+            )
+    result = manual_save_roster(
+        db,
+        current_user,
+        [item.model_dump() for item in payload.entries],
+        location_code=payload.location_code,
+        period_start=payload.period_start,
+        period_end=payload.period_end,
+        notes=payload.notes,
+    )
+    return result
+
+
 # --- Solver-based roster generation (draft workflow) ------------------------ #
 
 @router.post("/rosters/generate", response_model=RosterGenerateResponse, status_code=201, operation_id="schedulingGenerateDraftRoster")
@@ -211,7 +255,22 @@ def generate_draft_roster_endpoint(
 
     Returns the draft ID and full solver output including assignments,
     unfilled slots, weight breakdown, and constraint violations.
+
+    When the solver is absent (OR-Tools unavailable) this returns a 200
+    empty-state instead of crashing: a draft shell with solver_status
+    UNAVAILABLE and no assignments. Continuing is the manual roster save
+    path (POST /roster/manual-save) — solver output is never fabricated.
     """
+    # Solver-absent guard: empty-state, not a crash, not fabricated output.
+    if not is_solver_available():
+        return solver_absent_empty_state(
+            db,
+            {
+                "start_date": payload.start_date.isoformat(),
+                "end_date": payload.end_date.isoformat(),
+                "location_code": payload.location_code,
+            },
+        )
     # Convert Pydantic models to dict for the solver
     problem = {
         "start_date": payload.start_date.isoformat(),

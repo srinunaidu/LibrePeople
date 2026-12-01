@@ -46,6 +46,9 @@ class ReconciliationReport:
             "discrepancies": self.discrepancies,
             "payslips": self.payslips,
             "generated_at": self.generated_at,
+            # Wave-6 honesty (G2/criterion 11): gratuity is never calculated
+            # and never enters payable, net-pay or bank totals.
+            "gratuity": "not_calculated",
         }
 
 
@@ -142,9 +145,27 @@ def build_pay_run_reconciliation(db, run_id: int) -> ReconciliationReport:
                 "message": error,
             })
 
-    # Build payslip details for the report
+    # Build payslip details for the report. Each entry also carries the
+    # inputs the run excluded (criterion 11): unverified time/leave never
+    # enters payable totals, and gratuity is never calculated (G2).
+    import json as _json
+
+    _stored_by_employee = {s.employee_id: s for s in payslips}
     payslip_details = []
     for ps in recon.payslips:
+        stored = _stored_by_employee.get(ps.employee_id)
+        excluded: list = []
+        unverified = 0
+        if stored is not None and stored.inputs_json:
+            try:
+                _inputs = _json.loads(stored.inputs_json) or {}
+            except Exception:
+                _inputs = {}
+            excluded = _inputs.get("not_included") or []
+            try:
+                unverified = int(_inputs.get("unapproved_time_entries") or 0)
+            except Exception:
+                unverified = 0
         payslip_details.append({
             "payslip_id": ps.payslip_id,
             "employee_id": ps.employee_id,
@@ -154,6 +175,10 @@ def build_pay_run_reconciliation(db, run_id: int) -> ReconciliationReport:
             "employee_contributions": ps.employee_contributions,
             "employer_contributions": ps.employer_contributions,
             "trace_id": ps.trace_id,
+            # Honesty labels: excluded inputs and the gratuity position.
+            "not_included": excluded,
+            "unapproved_time_entries": unverified,
+            "gratuity": "not_calculated",
         })
 
     # Build totals

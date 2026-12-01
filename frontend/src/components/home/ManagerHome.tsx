@@ -63,7 +63,7 @@ export default function ManagerHome() {
       setReviews(rv.data || [])
       setPresentToday(att.data?.present ?? 0)
     } catch {
-      setError("We couldn't load your team workspace.")
+      setError("Couldn't load your team workspace. Please try again.")
     } finally {
       setLoading(false)
     }
@@ -126,7 +126,19 @@ export default function ManagerHome() {
         description="Approvals, team attendance, goals and upcoming reviews."
       />
 
-      {error && <Alert tone="error">{error}</Alert>}
+      {error && (
+        <Alert
+          tone="error"
+          title="Couldn't load your team workspace"
+          action={
+            <Button size="sm" variant="secondary" onClick={() => { setError(""); void load(true) }}>
+              Retry
+            </Button>
+          }
+        >
+          {error}
+        </Alert>
+      )}
       {notice && <Alert tone="success">{notice}</Alert>}
 
       {needs.length > 0 && <NeedsAction title="Needs your action" items={needs} emptyMessage="No pending approvals or actions." />}

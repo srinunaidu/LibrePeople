@@ -51,6 +51,37 @@ docker compose ps
 docker compose logs -f backend
 ```
 
+## 2b. Storage durability — documents & offer letters (wave7 §5.9)
+
+Document bytes are selected by `STORAGE_BACKEND` (`backend/app/core/config.py:148-160`):
+
+- The default `LOCAL_STORAGE_DIR=/tmp/karmathy-storage` is the process's
+  **ephemeral** `/tmp`: it does NOT survive a redeploy and must **never** be
+  claimed as durable (Tier-1 gate).
+- A durable local deployment points `LOCAL_STORAGE_DIR` at a **persistent
+  volume**, e.g. `/var/lib/librepeople/storage`:
+
+```sh
+sudo mkdir -p /var/lib/librepeople/storage
+sudo chown -R librepeople:librepeople /var/lib/librepeople/storage
+```
+
+```sh
+# in .env (persistent — survives restarts and redeploys)
+STORAGE_BACKEND=local
+LOCAL_STORAGE_DIR=/var/lib/librepeople/storage
+```
+
+  Mount the same path into the backend container (compose volume) so the
+  bytes outlive the container filesystem.
+- Otherwise use object storage: `STORAGE_BACKEND=oci` (Oracle Object
+  Storage) or `STORAGE_BACKEND=s3` (R2/S3-compatible) with the matching
+  `OCI_*` / `R2_*` values from `.env.example`.
+
+A commented durable example lives in `.env.example` (`LOCAL_STORAGE_DIR`).
+Restart-persistence is proven by test (upload → process restart → identical
+download bytes), not by claiming `/tmp` as durable.
+
 ## 3. Confirm the schema is at head
 
 The backend container already ran `python -m scripts.migrate upgrade` as its

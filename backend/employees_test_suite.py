@@ -500,6 +500,22 @@ check("a duplicate employee number is 409 duplicate_natural_key",
       and (duplicate.json().get("error") or {}).get("code") == "duplicate_natural_key",
       f"got {duplicate.status_code}: {duplicate.text[:160]}")
 
+# Wave3 dup-409: the check is tenant-scoped and case-insensitive, for the
+# employee number and for the email address alike.
+case_code = client.post(LIST, headers=HR, json={**created_payload, "employee_id": "emp-create-1", "email": "other.address@example.com"})
+check("a case-variant employee number is 409 duplicate_natural_key",
+      case_code.status_code == 409
+      and (case_code.json().get("error") or {}).get("code") == "duplicate_natural_key"
+      and ((case_code.json().get("error") or {}).get("details") or {}).get("field") == "employee_id",
+      f"got {case_code.status_code}: {case_code.text[:160]}")
+
+case_email = client.post(LIST, headers=HR, json={**created_payload, "employee_id": "EMP-CREATE-2", "email": "Created.Through.Api@EXAMPLE.com"})
+check("a case-variant email is 409 duplicate_natural_key",
+      case_email.status_code == 409
+      and (case_email.json().get("error") or {}).get("code") == "duplicate_natural_key"
+      and ((case_email.json().get("error") or {}).get("details") or {}).get("field") == "email",
+      f"got {case_email.status_code}: {case_email.text[:160]}")
+
 incomplete = client.post(LIST, headers=HR, json={"first_name": "No Number"})
 check("a create missing required fields is 422", incomplete.status_code == 422,
       f"got {incomplete.status_code}: {incomplete.text[:140]}")

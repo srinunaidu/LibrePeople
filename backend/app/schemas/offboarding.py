@@ -57,6 +57,9 @@ class TerminationOut(BaseModel):
     decided_by: Optional[int] = None
     decided_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None
+    # The last-day record (wave7): who marked the separation effective + when.
+    separated_by: Optional[int] = None
+    separated_at: Optional[datetime] = None
     items: list["OffboardingItemOut"] = []
 
     class Config:

@@ -374,8 +374,11 @@ try:
     p6 = make_period("2026-07-31")
     b1 = make_run(p6, "QQ", "EUR", SA)
     client.post(f"/api/v1/payroll/runs/{b1}/process", headers=SA)
-    # approve by different user than processor (SA processed, so HR cannot? HR can approve? processor=SA, approver HR ok)
+    # approve by different user than processor (SA processed, so HR approves), then
+    # finalize: wave-6 G5 makes the bank file Finalized-only (Approved is 422).
     client.post(f"/api/v1/payroll/runs/{b1}/approve", headers=HR)
+    rf_b1 = client.post(f"/api/v1/payroll/runs/{b1}/finalize", headers=SA)
+    check("bank run finalizes before payment file", rf_b1.status_code == 200, rf_b1.text[:160])
     rn = client.post(f"/api/v1/payroll/runs/{b1}/payment-file?format=nacha", headers=SA)
     check("nacha 200", rn.status_code == 200, rn.text[:200])
     check("nacha has hash header", "x-payment-hash" in {k.lower() for k in rn.headers.keys()},
@@ -444,6 +447,30 @@ try:
             _emp.ifsc_code = None
             db.add(_emp)
         db.commit()
+    # --- wave-6 G5 Payroll-only: non-Payroll kind/format never mints a file
+    print("\n[bank payroll-only 422]")
+    r_swift = client.post(f"/api/v1/payroll/runs/{b1}/payment-file?format=swift", headers=SA)
+    assert_envelope(r_swift, "invalid_payment_format", 422)
+    check("non-Payroll payment format refused 422", r_swift.status_code == 422, r_swift.text[:200])
+    # A run carrying a non-payroll run_type is refused the same way. The DB
+    # CHECK mirrors the API allow-list, so the gate is exercised directly.
+    from types import SimpleNamespace as _NS
+    from app.api.v1.endpoints import payroll as _payroll_ep
+    from app.core.errors import ApiError as _ApiError
+    try:
+        _payroll_ep._require_payroll_run_type(_NS(run_type="bonus"))
+        check("non-Payroll run_type refused 422", False, "no refusal raised for run_type='bonus'")
+    except _ApiError as exc:
+        check("non-Payroll run_type refused 422",
+              exc.status_code == 422 and exc.code == "invalid_run_type",
+              f"code={exc.code} status={exc.status_code}")
+    for _ok_type in ("regular", "off_cycle", "adjustment", "reversal", None):
+        try:
+            _payroll_ep._require_payroll_run_type(_NS(run_type=_ok_type))
+            check(f"payroll run_type {(_ok_type or 'missing')!r} passes the gate", True, "")
+        except _ApiError as exc:
+            check(f"payroll run_type {(_ok_type or 'missing')!r} passes the gate", False,
+                  f"code={exc.code} status={exc.status_code}")
     # reconciliation hash match
     rr2 = client.get(f"/api/v1/payroll/runs/{b1}/reconciliation", headers=SA)
     check("reconciliation 200", rr2.status_code == 200, rr2.text[:300])

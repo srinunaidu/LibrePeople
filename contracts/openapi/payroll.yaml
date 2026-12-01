@@ -214,7 +214,10 @@ paths:
         time entries that are not approved are counted as exceptions and excluded, overtime is paid
         from approved hours at the employee''s derived hourly rate, and only unpaid leave types reduce
         pay. The rows that fed the calculation are recorded on the payslip as `inputs_json`, including
-        the entries that were excluded.'
+        the entries that were not approved and therefore excluded: the `not_included` list names every
+        unapproved time entry and every provisional leave request with its reason, so nothing is silently
+        dropped or paid. IN FY26-27+ periods and demo/skeleton packs are withheld with 409 `pay_withheld`
+        and the withheld banner; nothing is calculated and nothing is written.'
       x-lifecycle: released
       parameters:
       - name: run_id
@@ -306,8 +309,10 @@ paths:
       - bearerAuth: []
       summary: Approve a pay run
       description: 'Approves a calculated run and moves it to `approved`. The approver must hold the payroll
-        approval role and may not approve a run they prepared themselves: that returns 403 `separation_of_duties`.
-        A run that is not calculated returns 409 `invalid_state_transition`.'
+        approval role and may not approve a run they prepared themselves: that returns 403 `separation_of_duties`
+        (maker-checker: a second person is required). A run that is not calculated returns 409
+        `invalid_state_transition`. Withheld periods (IN FY26-27+) and demo/skeleton packs return 409
+        `pay_withheld` with the withheld banner; nothing is calculated and nothing is changed.'
       parameters:
       - name: run_id
         in: path
@@ -353,8 +358,9 @@ paths:
       summary: Finalise a pay run
       description: 'Finalises an approved run. From this moment the run and its payslips are immutable:
         any later attempt to change them returns 409 `pay_run_already_finalised`. Finalising without an
-        approval returns 409 `invalid_state_transition`. The payslips are issued and the payment file
-        becomes available.'
+        approval returns 409 `invalid_state_transition`. Withheld periods (IN FY26-27+) and demo/skeleton
+        packs return 409 `pay_withheld` with the withheld banner. The payslips are issued and the payment file
+        becomes available (Finalized-only bank download, audit-logged).'
       x-lifecycle: planned
       parameters:
       - name: run_id
@@ -537,10 +543,15 @@ paths:
       security:
       - bearerAuth: []
       summary: Export the payment file of a pay run
-      description: 'Returns the description of the payment file of a finalised run. The file itself is
-        fetched from the short lived download URL; the bytes are never inlined in this response. A run
-        that is not finalised has no payment file and returns 409 `invalid_state_transition`. Exports
-        are rate limited: too many exports in a period returns 429 `export_quota_exceeded`.'
+      description: 'Returns the description of the payment file of a finalised run. The bank download is
+        Finalized-only (G5): an Approved-but-not-finalized run returns 422 `invalid_state_transition`;
+        only verified in-standard FY25-26 runs pay. Withheld periods (IN FY26-27+) and demo/skeleton
+        packs return 409 `pay_withheld` with the withheld banner. Every download is audit-logged without
+        bank account numbers; bank account numbers are masked to ****1234 in every API response, preview,
+        log and report — full numbers never leave the server except inside the downloadable bank file
+        itself. The file itself is fetched from the short lived download URL; the bytes are never inlined
+        in this response. A run that is not finalised has no payment file and returns 409 `invalid_state_transition`.
+        Exports are rate limited: too many exports in a period returns 429 `export_quota_exceeded`.'
       x-lifecycle: planned
       parameters:
       - name: run_id
@@ -677,3 +688,115 @@ paths:
           description: OK.
         '401':
           $ref: '#/components/responses/Unauthorized'
+  /payroll/payslips/{slip_id}/pdf:
+    get:
+      operationId: payrollGetPayslipPdf
+      tags:
+      - payroll
+      security:
+      - bearerAuth: []
+      summary: Download one payslip (own-payslip only)
+      description: 'Renders the printable payslip from the stored lines (no recalculation). Own-payslip
+        only: any other employee id returns 403 (never 404, so the id cannot be used as an oracle) with
+        no data leaked. A payslip of a run that was never finalized returns 422 `payslip_not_finalized`.
+        Withheld periods (IN FY26-27+) and demo/skeleton packs return 409 `pay_withheld`.'
+      x-lifecycle: released
+      parameters:
+      - name: slip_id
+        in: path
+        required: true
+        description: Identifier of the payslip.
+        schema:
+          type: string
+      responses:
+        '200':
+          description: The printable payslip (HTML, print to PDF).
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /payroll/runs/{run_id}/fnf:
+    get:
+      operationId: payrollGetFnf
+      tags:
+      - payroll
+      security:
+      - bearerAuth: []
+      summary: Read the Full & Final settlement (gratuity not_calculated)
+      description: 'Full & Final settlement, read-only: terminated employees only (active staff are refused
+        422 `fnf_not_terminated`). Gratuity is never calculated and never payable through payroll (G2):
+        the settlement returns `gratuity: not_calculated` with gratuity_payable 0.00, excluded from the
+        gross/net settlement totals, with an explanatory note. Recon surfaces the same `not_calculated`
+        label and lists excluded inputs per payslip.'
+      x-lifecycle: released
+      parameters:
+      - name: run_id
+        in: path
+        required: true
+        description: Identifier of the pay run.
+        schema:
+          type: string
+      - name: employee_id
+        in: query
+        required: true
+        description: Employee ID for the settlement.
+        schema:
+          type: integer
+      responses:
+        '200':
+          description: The settlement with gratuity not_calculated.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+components:
+  schemas:
+    NotIncludedItem:
+      type: object
+      required: [type, reason]
+      description: One approved-inputs row the run excluded (never paid), named with its reason.
+      properties:
+        type:
+          type: string
+          enum: [time_entry, leave_request]
+        id:
+          type: integer
+          nullable: true
+        reason:
+          type: string
+          example: time_entry_not_approved (status 'Draft' on 2026-03-14)
+    WithheldBanner:
+      type: object
+      required: [action, reason]
+      description: The details of the 409 pay_withheld envelope served on withheld periods/packs.
+      properties:
+        action:
+          type: string
+          example: process
+        reason:
+          type: string
+        pay_date:
+          type: string
+          format: date
+          nullable: true
+        jurisdiction:
+          type: string
+          nullable: true
+        rule_pack_id:
+          type: string
+          nullable: true

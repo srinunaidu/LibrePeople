@@ -1456,3 +1456,133 @@ def detect_deviations(
         "deviations": deviations,
         "summary": summary,
     }
+
+
+# --- Solver-absent guard + manual roster save (Wave 4) ---------------------- #
+
+def is_solver_available() -> bool:
+    """Read-only check of the solver dependency (no solver logic change)."""
+    from app.services.solver import ORTOOLS_AVAILABLE
+
+    return bool(ORTOOLS_AVAILABLE)
+
+
+def solver_absent_empty_state(
+    db: Session,
+    problem: dict,
+    reason: str = "solver_unavailable",
+) -> dict:
+    """Persist a draft shell and return an empty state, never a crash.
+
+    When OR-Tools is absent the generate endpoint must not 500 and must
+    not fabricate solver output: the draft carries solver_status
+    UNAVAILABLE with empty assignments, and the manager continues with
+    the manual roster save path.
+    """
+    from datetime import date as _date
+
+    from app.models.scheduling import RosterVersion
+
+    start_date = problem.get("start_date")
+    end_date = problem.get("end_date")
+    if isinstance(start_date, str):
+        start_date = _date.fromisoformat(start_date)
+    if isinstance(end_date, str):
+        end_date = _date.fromisoformat(end_date)
+
+    draft = RosterVersion(
+        location_code=problem.get("location_code"),
+        period_start=start_date,
+        period_end=end_date,
+        status="draft",
+        solver_status="UNAVAILABLE",
+        notes=json.dumps({
+            "problem": _json_serializable(problem),
+            "result": {
+                "status": "EMPTY",
+                "solver_status": "UNAVAILABLE",
+                "reason": reason,
+                "assignments": [],
+            },
+        }),
+    )
+    db.add(draft)
+    db.commit()
+    db.refresh(draft)
+
+    return {
+        "draft_id": draft.id,
+        "status": "EMPTY",
+        "solver_status": "UNAVAILABLE",
+        "timed_out": False,
+        "objective_value": None,
+        "weight_breakdown": {
+            "fairness": {},
+            "preference": 0,
+            "cost": 0.0,
+            "continuity": 0,
+            "weights": {},
+        },
+        "assignments": [],
+        "roster": [],
+        "unfilled_slots": [],
+        "unfilled": [],
+        "input_hash": "",
+    }
+
+
+def manual_save_roster(
+    db: Session,
+    current_user,
+    entries: list,
+    location_code=None,
+    period_start=None,
+    period_end=None,
+    notes: str | None = None,
+) -> dict:
+    """Save a manually entered roster when the solver is absent.
+
+    Persists the entries and records a manual draft version beside them
+    (solver_status MANUAL), so the manual path is reviewed and published
+    like any other draft. Never fabricates solver output.
+    """
+    from app.models.scheduling import RosterVersion
+    from app.crud import crud_scheduling as crud
+
+    saved = crud.manual_save_roster(db, entries)
+
+    draft = RosterVersion(
+        location_code=location_code,
+        period_start=period_start,
+        period_end=period_end,
+        status="draft",
+        solver_status="MANUAL",
+        published_by=getattr(current_user, "id", None),
+        notes=json.dumps({
+            "manual": True,
+            "entry_ids": [row.id for row in saved],
+            "notes": notes,
+        }),
+    )
+    db.add(draft)
+    db.commit()
+    db.refresh(draft)
+
+    from app.core.audit import record_audit
+    record_audit(
+        db,
+        current_user,
+        "manual_save_roster",
+        "RosterVersion",
+        draft.id,
+        details=f"Manual roster save: {len(saved)} entries (solver absent)",
+    )
+    db.commit()
+
+    return {
+        "draft_id": draft.id,
+        "status": "draft",
+        "solver_status": "MANUAL",
+        "entry_count": len(saved),
+        "entries": saved,
+    }

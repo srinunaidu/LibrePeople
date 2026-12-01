@@ -1,101 +1,139 @@
-/* LV-01 — Leave types/accruals/carry-over/holidays (depends HR-01 + CF-05)
- * CF-05 (Leave types + accrual parameters) is BASELINE verified.
- * Uses real /clients/{id}/settings endpoint for per-tenant leave config.
- * No fabricated leave types; reads actual seeded data.
+/* Wave 4 — leave types admin (seeded/configured types, manual grants).
+ * Types are listed and managed here; entitlements are manual copies
+ * (FN-10): the ledger flags them, and no accrual job runs.
+ * Real endpoints (backend/app/api/v1/endpoints/leave.py):
+ *   GET/POST /leave/types   PUT /leave/types/{id}
+ *   POST /leave/entitlements/manual-grant {employee_id, leave_type_id,
+ *     entitlement_year, days, description?} → reference_type manual_grant
  */
 import { useCallback, useEffect, useState } from "react"
 import { Layout } from "@/components/Layout"
-import { Input,Alert, Button, LoadingRegion, PageHeader, SectionCard, RetryableAlert, TableSkeleton, EmptyState} from "@/components/ui"
+import { Button, EmptyState, LoadingRegion, PageHeader, SectionCard, Alert, Table, StatusPill } from "@/components/ui"
 
 import { useAuth } from "@/context/AuthContext"
-import { useTenant } from "@/context/TenantContext"
-import api, { getClientIdBySlug, errorMessage } from "@/lib/api"
+import api, { errorMessage } from "@/lib/api"
+import { fetchAllEmployees } from "@/lib/employees"
+import type { Employee } from "@/types"
 
-const LEAVE_TYPES = [
-  { value: "annual", label: "Annual Leave" },
-  { value: "sick", label: "Sick Leave" },
-  { value: "carry_over", label: "Carry-over Leave" },
-  { value: "public_holiday", label: "Public Holiday" },
-  { value: "unpaid", label: "Unpaid Leave" },
-]
+interface LeaveType {
+  id: number
+  name: string
+  code: string
+  is_paid: boolean
+  max_days_per_year: number
+  is_active: boolean
+}
 
 export default function LeaveTypes() {
   const { user } = useAuth()
-  const { tenant } = useTenant()
-  const [clientId, setClientId] = useState<number | null>(null)
-
-  const canWrite = user?.role === "SuperAdmin"
-  const [leaveType, setLeaveType] = useState("annual")
-  const [accrualRate, setAccrualRate] = useState("2.5")
+  const canWrite = user?.role === "SuperAdmin" || user?.role === "HR"
+  const [types, setTypes] = useState<LeaveType[]>([])
+  const [employees, setEmployees] = useState<Employee[]>([])
+  const [form, setForm] = useState({ name: "", code: "", max_days_per_year: 20, is_paid: true })
+  const [grant, setGrant] = useState({ employee_id: "", leave_type_id: "", entitlement_year: new Date().getFullYear(), days: 1, description: "" })
   const [loading, setLoading] = useState(true)
-  const [saving, setSaving] = useState(false)
+  const [busy, setBusy] = useState("")
   const [notice, setNotice] = useState("")
   const [actionError, setActionError] = useState("")
   const [error, setError] = useState<unknown | null>(null)
 
   const load = useCallback(async () => {
-    if (!canWrite) { setLoading(false); return }
-    setLoading(true); setError(null); setNotice("")
-    const id = await getClientIdBySlug()
-    setClientId(id)
-    if (id === null) {
-      setError("Could not resolve the company. Check the server connection and retry.");
-      setLoading(false);
-      return;
-    }
+    setLoading(true); setError(null)
     try {
-      const { data } = await api.get(`/onboarding-portal/clients/${id}/settings`)
-      const m: Record<string, string> = {}
-      for (const s of data || []) (m as any)[s.key] = s.value
-      setLeaveType(m["leave_default"] || "annual")
-      setAccrualRate(m["leave_accrual"] || "2.5")
+      const { data } = await api.get("/leave/types")
+      setTypes(data ?? [])
+      fetchAllEmployees().then(({ items }) => setEmployees(items)).catch(() => setEmployees([]))
     } catch (e) { setError(e) } finally { setLoading(false) }
-  }, [canWrite])
+  }, [])
   useEffect(() => { load() }, [load])
 
   const save = async () => {
-    if (clientId === null) return
-    setSaving(true); setNotice(""); setActionError("")
+    if (!form.name.trim() || !form.code.trim()) { setActionError("Name and code are required."); return }
+    setBusy("save"); setNotice(""); setActionError("")
     try {
-      await api.put(`/onboarding-portal/clients/${clientId}/settings/leave_default`, { value: leaveType })
-      await api.put(`/onboarding-portal/clients/${clientId}/settings/leave_accrual`, { value: accrualRate })
-      setNotice("Leave type settings saved.")
-    } catch (e) { setActionError(errorMessage(e, "The action could not be completed.")) } finally { setSaving(false) }
+      await api.post("/leave/types", form)
+      setForm({ name: "", code: "", max_days_per_year: 20, is_paid: true })
+      await load()
+      setNotice("Leave type saved.")
+    } catch (e) { setActionError(errorMessage(e, "The leave type could not be saved.")) } finally { setBusy("") }
   }
 
-  if (!canWrite) return <Layout><EmptyState title="Not visible for your role" description={`This screen requires SuperAdmin; your role is ${user?.role || "unknown"}.`} /></Layout>
+  const manualGrant = async () => {
+    if (!grant.employee_id || !grant.leave_type_id || grant.days <= 0) {
+      setActionError("Choose an employee, a type and a positive number of days.")
+      return
+    }
+    setBusy("grant"); setNotice(""); setActionError("")
+    try {
+      await api.post("/leave/entitlements/manual-grant", {
+        employee_id: Number(grant.employee_id),
+        leave_type_id: Number(grant.leave_type_id),
+        entitlement_year: Number(grant.entitlement_year),
+        days: Number(grant.days),
+        description: grant.description || undefined,
+      })
+      await load()
+      setNotice("Manual grant recorded as a flagged ledger copy (FN-10) — no accrual job involved.")
+    } catch (e) { setActionError(errorMessage(e, "The grant could not be recorded.")) } finally { setBusy("") }
+  }
 
-  if (loading) return <LoadingRegion label="Leave Types"><TableSkeleton rows={4} cols={4} /></LoadingRegion>
+  if (!canWrite) return <Layout><EmptyState title="Not visible for your role" description={`Leave types require SuperAdmin or HR; your role is ${user?.role || "unknown"}.`} /></Layout>
+  if (loading) return <Layout><LoadingRegion label="Leave types"><p>Loading leave types…</p></LoadingRegion></Layout>
 
   return (
-      <>
-    <PageHeader compact title="Leave Types + Accruals + Carry-over + Holidays" description="LV-01 · leave types/accruals/carry-over/holidays · depends HR-01 (shipped R2) + CF-05 (BASELINE verified) · reads /clients/:slug/settings; AD-07 audit on save." />
-      <div className="max-w-3xl mx-auto px-6 py-10 space-y-8">
+    <Layout>
+      <PageHeader compact title="Leave types" description="Seeded and configurable types; manual entitlement grants are ledger copies flagged as manual." />
+      <div className="max-w-5xl mx-auto px-6 py-10 space-y-8">
         {notice && <Alert tone="success">{notice}</Alert>}
         {actionError && <Alert tone="error">{actionError}</Alert>}
-        {!!error && <RetryableAlert err={error} title="The leave types + accruals + carry-over + holidays could not be read." fallback="The leave types + accruals + carry-over + holidays could not be read." onRetry={load} />}
-        <SectionCard compact title="Leave type settings" description="Per-tenant from /clients/:slug/settings; CF-05 BASELINE verified.">
-          <div className="grid sm:grid-cols-2 gap-4">
-            <div>
-              <label>Default leave type</label>
-              <select
-                value={leaveType}
-                onChange={e => setLeaveType(e.target.value)}
-                className="w-full rounded border px-3 py-2"
-              >
-                {LEAVE_TYPES.map(l => (
-                  <option key={l.value} value={l.value}>{l.label}</option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label>Accrual rate (days/month)</label>
-              <Input value={accrualRate} onChange={e => setAccrualRate(e.target.value)} disabled={!canWrite || saving || !clientId} className="font-mono" placeholder="e.g. 2.5" />
-            </div>
+        {!!error && <Alert tone="error">Leave types could not be loaded. Use Reload to retry.</Alert>}
+
+        <SectionCard compact title="Types" description="From /leave/types — the same list the Leave page reads.">
+          {types.length === 0 ? (
+            <EmptyState title="No leave types" description="Seed the first type below." />
+          ) : (
+            <Table
+              columns={[
+                { key: "code", header: "Code", accessor: (t) => <span className="font-mono">{t.code}</span> },
+                { key: "name", header: "Name", accessor: (t) => t.name },
+                { key: "days", header: "Days/year", accessor: (t) => <span className="num">{t.max_days_per_year}</span> },
+                { key: "paid", header: "Paid", accessor: (t) => (t.is_paid ? "Yes" : "No") },
+                { key: "status", header: "Status", accessor: (t) => <StatusPill status={t.is_active ? "Active" : "Inactive"} /> },
+              ]}
+              data={types}
+              keyAccessor={(t) => t.id}
+              caption="Configured leave types"
+              sortable={false}
+            />
+          )}
+          <div className="grid sm:grid-cols-2 gap-3 mt-4">
+            <input className="input" placeholder="Name (e.g. Annual)" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} aria-label="Type name" />
+            <input className="input font-mono" placeholder="Code (e.g. ANNUAL)" value={form.code} onChange={(e) => setForm({ ...form, code: e.target.value })} aria-label="Type code" />
+            <input className="input" type="number" placeholder="Days per year" value={form.max_days_per_year} onChange={(e) => setForm({ ...form, max_days_per_year: Number(e.target.value) })} aria-label="Days per year" />
+            <label className="flex items-center gap-2 text-sm">
+              <input type="checkbox" checked={form.is_paid} onChange={(e) => setForm({ ...form, is_paid: e.target.checked })} /> Paid
+            </label>
           </div>
-          <Button onClick={save} disabled={!canWrite || saving || !clientId} className="mt-4">{saving ? "Saving…" : "Save leave type"}</Button>
+          <Button className="mt-4" disabled={busy === "save"} type="button" onClick={save}>{busy === "save" ? "Saving…" : "Save leave type"}</Button>
         </SectionCard>
-        <div className="text-xs text-fg-muted">LV-01 · R3 · depends HR-01 + CF-05 · no fabricated leave types.</div>
+
+        <SectionCard compact title="Manual entitlement grant" description="A ledger copy flagged as manual (FN-10). Verify it on the Leave ledger: the row carries reference_type manual_grant.">
+          <div className="grid sm:grid-cols-2 gap-3">
+            <select className="input" value={grant.employee_id} onChange={(e) => setGrant({ ...grant, employee_id: e.target.value })} aria-label="Employee">
+              <option value="">Employee…</option>
+              {employees.map((e) => <option key={e.id} value={e.id}>{e.first_name} {e.last_name}</option>)}
+            </select>
+            <select className="input" value={grant.leave_type_id} onChange={(e) => setGrant({ ...grant, leave_type_id: e.target.value })} aria-label="Leave type">
+              <option value="">Leave type…</option>
+              {types.map((t) => <option key={t.id} value={t.id}>{t.code}</option>)}
+            </select>
+            <input className="input" type="number" placeholder="Year" value={grant.entitlement_year} onChange={(e) => setGrant({ ...grant, entitlement_year: Number(e.target.value) })} aria-label="Year" />
+            <input className="input" type="number" min={0.5} step={0.5} placeholder="Days" value={grant.days} onChange={(e) => setGrant({ ...grant, days: Number(e.target.value) })} aria-label="Days" />
+            <input className="input sm:col-span-2" placeholder="Description (optional)" value={grant.description} onChange={(e) => setGrant({ ...grant, description: e.target.value })} aria-label="Description" />
+          </div>
+          <Button className="mt-4" disabled={busy === "grant"} type="button" onClick={manualGrant}>{busy === "grant" ? "Granting…" : "Record manual grant"}</Button>
+        </SectionCard>
       </div>
-  </>)
+    </Layout>
+  )
 }

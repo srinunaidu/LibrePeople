@@ -431,6 +431,35 @@ paths:
         '503':
           $ref: '#/components/responses/DependencyUnavailable'
 
+  /import-export/employee-template.csv:
+    get:
+      operationId: importsEmployeeTemplateCsv
+      tags: [imports]
+      security: [{bearerAuth: []}]
+      summary: Download the canonical employee CSV template
+      description: >-
+        An alias for the employee template: the same bytes as
+        `/import-export/template/employees`. The header row is the
+        employee contract's canonical columns, in order, plus one example
+        row generated from the contract, so the template and
+        `imports/spec.py` cannot drift.
+      x-lifecycle: released
+      responses:
+        '200':
+          description: The employee template, as a CSV.
+          content:
+            text/csv:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/DependencyUnavailable'
+
   /import-export/template/{entity}:
     get:
       operationId: importsTemplateEntity

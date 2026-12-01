@@ -153,7 +153,7 @@ events:
           description: "Wall-clock duration of the run in seconds, from start to completion."
 
   payroll_run.failed:
-    description: "The payroll run could not be completed. The error_code uses the shared error-code vocabulary in `contracts/errors.md`, the same list the HTTP error envelope uses, so a consumer can branch on the code and never on the message. The error_message is safe to display: no stack trace, no SQL, no host names and no personal data."
+    description: "The payroll run could not be completed. The error_code uses the shared error-code vocabulary in `contracts/errors.md`, the same list the HTTP error envelope uses, so a consumer can branch on the code and never on the message. Withheld periods and demo/skeleton packs fail with `pay_withheld` (nothing calculated, nothing written). Gratuity is never calculated (not_calculated, G2) and bank account numbers are masked to ****1234 in every payload — the error_message is safe to display: no stack trace, no SQL, no host names and no personal data."
     type: payroll_run.failed
     publisher: payroll
     subscribers: [audit, webhooks, notifications]

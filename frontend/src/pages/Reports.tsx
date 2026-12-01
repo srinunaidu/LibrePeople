@@ -194,10 +194,11 @@ export default function Reports() {
   const currency = tenant?.currency || undefined
   // Mirrors backend/app/api/v1/endpoints/reports.py: dashboard, headcount,
   // leave and labour-cost are REPORTS_ROLES (SuperAdmin, HR, PayrollViewer
-  // — `:20/:29/:37/:45`); the audit trail is ADMIN_ROLES (`:63`). A Manager
+  // — `:20/:29/:37/:45`); the audit trail is ADMIN_ROLES (admin_audit.py
+  // list + `:63` report slice over the same chain table). A Manager
   // is outside REPORTS_ROLES and gets a role card instead of four blank
   // cards; a PayrollViewer still sees the org stats even though
-  // /reports/audit answers 403.
+  // the audit section answers 403.
   const orgRole = ["SuperAdmin", "HR", "PayrollViewer"].includes(user?.role ?? "")
   const isAdmin = user?.role === "SuperAdmin" || user?.role === "HR"
 
@@ -246,7 +247,10 @@ export default function Reports() {
       api.get("/reports/headcount"),
       api.get("/reports/leave"),
       api.get("/reports/labor-cost"),
-      api.get("/reports/audit?limit=25"),
+      // The audit views read the chain mount the verifier walks
+      // (GET /admin/audit/* served from admin_audit.py) — not a parallel
+      // query — so list and verify can never disagree about the trail.
+      api.get("/admin/audit/?limit=25"),
     ])
     const keys: LoadKey[] = ["dashboard", "headcount", "leave", "labor", "audit"]
     const failedKeys: LoadKey[] = []
@@ -438,7 +442,8 @@ export default function Reports() {
         <SchedulesSection />
       </div>
 
-      {/* /reports/audit is ADMIN_ROLES (reports.py:63): a PayrollViewer
+      {/* The audit trail is ADMIN_ROLES (admin_audit.py list + reports.py:63
+          slice): a PayrollViewer
           still gets every org stat above, and this card names the reason
           instead of silently listing nothing. */}
       <SectionCard compact icon={<IconShield />} title="Audit trail"

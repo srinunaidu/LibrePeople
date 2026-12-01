@@ -43,8 +43,13 @@ export default function TimeAttendance() {
     isAdmin ||
     user?.role === "Manager" ||
     user?.role === "Associate"
-  // Timesheet approval is MANAGER_ROLES (time_attendance.py:231); an
-  // Associate may submit but must not be offered approve.
+  // Timesheet approval is MANAGER_ROLES; an Associate may submit but must
+  // not be offered approve. All decisions go through the shared approval
+  // queue (one queue, §5.7): timesheets via
+  // /approvals/by-subject/timesheet/... and corrections via
+  // /approvals/by-subject/time_correction/... — the per-module approve
+  // routes are re-routed server-side (FN-01) and direct decides without a
+  // shared row are refused.
   const isManager = isAdmin || user?.role === "Manager"
   const [employees, setEmployees] = useState<Employee[]>([])
   const [selected, setSelected] = useState<number | "">("")
@@ -299,10 +304,8 @@ export default function TimeAttendance() {
                     )}
                     {t.status === "Submitted" &&
                       (isManager ? (
-                        /* POST /time/timesheets/{id}/approve is
-                           MANAGER_ROLES (time_attendance.py:223) */
                         <Button variant="ghost" disabled={busy === `a${t.id}`}
-                          onClick={() => act(`a${t.id}`, () => api.post(`/time/timesheets/${t.id}/approve`), "Approved")}>
+                          onClick={() => act(`a${t.id}`, () => api.post(`/approvals/by-subject/timesheet/${t.id}/approve`), "Approved")}>
                           Approve
                         </Button>
                       ) : (
@@ -412,11 +415,11 @@ export default function TimeAttendance() {
                   c.status === "Pending" && isManager ? (
                     <div className="flex items-center gap-3">
                       <Button variant="ghost" disabled={busy === `ca${c.id}`}
-                        onClick={() => act(`ca${c.id}`, () => api.post(`/time/corrections/${c.id}/approve`), "Correction approved")}>
+                        onClick={() => act(`ca${c.id}`, () => api.post(`/approvals/by-subject/time_correction/${c.id}/approve`), "Correction approved")}>
                         Approve
                       </Button>
                       <Button variant="ghost" disabled={busy === `cr${c.id}`}
-                        onClick={() => act(`cr${c.id}`, () => api.post(`/time/corrections/${c.id}/reject`), "Correction rejected")}>
+                        onClick={() => act(`cr${c.id}`, () => api.post(`/approvals/by-subject/time_correction/${c.id}/reject`, { note: "Rejected from the Time queue" }), "Correction rejected")}>
                         Reject
                       </Button>
                     </div>

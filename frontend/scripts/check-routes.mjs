@@ -158,6 +158,7 @@ const PUBLIC_PAGES = new Set([
   "NotFound.tsx",
   "Privacy.tsx",
   "Resources.tsx",
+  "Setup.tsx", // first-run wizard: public like Login, own shell
   "Solutions.tsx",
   "Terms.tsx",
 ])
@@ -211,17 +212,17 @@ for (const f of SHELL_FILES) {
 // lib/nav.ts in Phase C. A page that is registered but that no menu item
 // reaches reads to the user as "the menu is missing" or "the link is a dummy".
 const NAV_EXPECTED = [
-  ["/dashboard", "Overview"],
+  ["/dashboard", "Home"],
   ["/people", "People"],
-  ["/time", "Attendance+Time"],
+  ["/time", "Time"],
   ["/scheduling", "Scheduling"],
   ["/forecasting", "Forecasting"],
   ["/leave", "Leave"],
-  ["/recruiting", "Recruit"],
-  ["/platform/payroll", "Payroll"],
-  ["/reports", "Reports"],
+  ["/recruiting", "Hire"],
+  ["/platform/payroll", "Pay"],
+  ["/reports", "More"],
   ["/import", "Import / Export"],
-  ["/client-onboarding", "Admin"],
+  ["/client-onboarding", "Client Onboarding"],
 ]
 // Phase C: the rail and drawer render lib/nav.ts (sections + subs), so the
 // config is the persistent chrome. A literal in either shell file also counts.

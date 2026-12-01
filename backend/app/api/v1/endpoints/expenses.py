@@ -67,6 +67,60 @@ router = APIRouter()
 RECEIPT_MAX_BYTES = 10 * 1024 * 1024
 
 
+def expense_queue_live() -> bool:
+    """Whether the shared expense queue is live (§5.8, wave-6 honesty).
+
+    When the queue is live, claims flow submit → shared queue → approve →
+    HR mark-paid. When it is not live, the money path freezes: create,
+    submit, l1-approve, approve and mark-paid are refused with 409
+    `expense_queue_not_live`, and the UI hides `/expenses`. Defaults to
+    live so existing deployments keep working; set
+    ``EXPENSE_QUEUE_LIVE=false`` to hide the queue.
+    """
+    return os.environ.get("EXPENSE_QUEUE_LIVE", "true").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
+
+def _require_queue_live() -> None:
+    if not expense_queue_live():
+        raise conflict(
+            "expense_queue_not_live",
+            "The expense queue is not live: claims cannot be created, "
+            "submitted, approved or marked paid until the queue is enabled "
+            "(EXPENSE_QUEUE_LIVE=true). In-flight claims are frozen.",
+        )
+
+
+#: Wave-6 honesty (criterion 8, non-goal): there are no travel or corporate
+#: expense categories. A category whose code or name names travel/corporate
+#: is refused with 422, and no claim may be filed under one.
+FORBIDDEN_EXPENSE_CATEGORY_FRAGMENTS = ("travel", "corporate")
+
+
+def _refuse_forbidden_category(code: str | None, name: str | None) -> None:
+    """Refuse a travel/corporate category code or name with 422."""
+    hay = f"{code or ''} {name or ''}".strip().lower()
+    for frag in FORBIDDEN_EXPENSE_CATEGORY_FRAGMENTS:
+        if frag and frag in hay:
+            raise validation(
+                "expense_category_not_allowed",
+                f"Expense category {code!r} / {name!r} is not allowed: "
+                "travel and corporate categories are not supported.",
+                category_code=code,
+                category_name=name,
+            )
+
+
+@router.get("/queue-status", operation_id="expensesGetQueueStatus")
+def queue_status(
+    db: Session = Depends(get_db),
+    u: User = Depends(require_roles(*WORKFORCE_ROLES)),
+):
+    """Whether the shared expense queue is live (drives the UI gate)."""
+    return {"live": expense_queue_live()}
+
+
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -200,6 +254,7 @@ def create_category(
 ):
     category_code = (payload.code or "").strip() or next_code(db, ExpenseCategory, ExpenseCategory.code, "EXP-")
     payload = payload.model_copy(update={"code": category_code})
+    _refuse_forbidden_category(category_code, payload.name)
     _ensure_unique_expense_category_code(db, category_code)
     obj = ExpenseCategory(**payload.model_dump())
     tenant_id = tenant_id_for(db)
@@ -239,6 +294,10 @@ def update_category(
         _ensure_unique_expense_category_code(
             db, changes["code"], exclude_id=category_id
         )
+    # A rename/recode onto travel/corporate is refused the same way create is.
+    _refuse_forbidden_category(
+        changes.get("code", obj.code), changes.get("name", obj.name)
+    )
     for field, value in changes.items():
         setattr(obj, field, value)
     db.add(obj)
@@ -274,6 +333,7 @@ def create_claim(
     db: Session = Depends(get_db),
     u: User = Depends(require_roles(*WORKFORCE_ROLES)),
 ):
+    _require_queue_live()
     _ensure_owner(db, u, payload.employee_id)
     ensure_reference(db, Employee, payload.employee_id, "Employee")
     category = ensure_reference(db, ExpenseCategory, payload.category_id, "ExpenseCategory")
@@ -293,6 +353,9 @@ def create_claim(
             entity="ExpenseCategory",
             id=category.id,
         )
+    # Wave-6 honesty: no claim may be filed under a travel/corporate
+    # category, even one that predates the create/update gate.
+    _refuse_forbidden_category(category.code, category.name)
     obj = ExpenseClaim(
         employee_id=payload.employee_id,
         category_id=payload.category_id,
@@ -362,6 +425,7 @@ def update_claim(
                 entity="ExpenseCategory",
                 id=category.id,
             )
+        _refuse_forbidden_category(category.code, category.name)
     for field, value in changes.items():
         setattr(obj, field, value)
     db.add(obj)
@@ -377,6 +441,7 @@ def submit_claim(
     db: Session = Depends(get_db),
     u: User = Depends(require_roles(*WORKFORCE_ROLES)),
 ):
+    _require_queue_live()
     obj = _load_claim(db, claim_id)
     _ensure_owner(db, u, obj.employee_id)
     _require_status(obj, ("DRAFT",), "SUBMITTED")
@@ -404,6 +469,7 @@ def l1_approve_claim(
     u: User = Depends(require_roles(*MANAGER_ROLES)),
 ):
     """First approval rung: the claimant's reporting line signs off."""
+    _require_queue_live()
     obj = _load_claim(db, claim_id)
     ensure_can_view_employee_or_403(db, u, obj.employee_id)
     _require_status(obj, ("SUBMITTED",), "L1_APPROVED")
@@ -432,6 +498,7 @@ def approve_claim(
     u: User = Depends(require_roles(*ADMIN_ROLES)),
 ):
     """Final approval: finance confirms a claim the line already approved."""
+    _require_queue_live()
     obj = _load_claim(db, claim_id)
     _require_status(obj, ("L1_APPROVED",), "APPROVED")
     obj.status = "APPROVED"
@@ -505,9 +572,11 @@ def mark_claim_paid(
     """Record that finance paid an approved claim.
 
     Payment is not a claim status: it flips ``payment_status`` only, and
-    only on an ``APPROVED`` claim that is still ``UNPAID``. Paying twice,
-    or paying something that was never approved, is refused.
+    only on an ``APPROVED`` claim that is still ``UNPAID``, while the queue
+    is live. Paying twice, or paying something that was never approved, is
+    refused.
     """
+    _require_queue_live()
     obj = _load_claim(db, claim_id)
     if obj.status != "APPROVED":
         raise conflict(

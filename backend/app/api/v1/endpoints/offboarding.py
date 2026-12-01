@@ -156,6 +156,15 @@ def update_termination(
     termination = crud.get_termination(db, termination_id)
     if not termination:
         raise HTTPException(status_code=404, detail="Termination not found")
+    # The generic update moves the case, never the person: flipping a case
+    # to Completed here would bypass the last-day action (actor + timestamp
+    # + the single employee-flip path). Completion goes through
+    # POST /terminations/{id}/last-day (or /complete, which delegates).
+    if payload.status == "Completed" and termination.status != "Completed":
+        raise HTTPException(
+            status_code=400,
+            detail="Use POST /terminations/{id}/last-day to complete a termination",
+        )
     termination = crud.update_termination(db, termination, payload)
     if payload.status == "In Progress" and termination.status == "Initiated":
         pass
@@ -164,25 +173,26 @@ def update_termination(
     return termination
 
 
-@router.post("/terminations/{termination_id}/complete", response_model=TerminationOut, operation_id="offboardingCreateOffboardingterminationscomplete")
-def complete_termination(
+@router.post("/terminations/{termination_id}/last-day", response_model=TerminationOut, operation_id="offboardingCreateOffboardingterminationslastday")
+def record_last_day(
     termination_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_roles(*ADMIN_ROLES)),
 ) -> Any:
+    """Record the employee's last day and separate them.
+
+    The separated explicit action: distinct from generic termination
+    create/update, it records the actor and the timestamp and is the only
+    path that flips the employee to a separated (inactive) state.
+    """
     termination = crud.get_termination(db, termination_id)
     if not termination:
         raise HTTPException(status_code=404, detail="Termination not found")
-    crud.complete_termination(db, termination)
-    # Mark the employee as terminated in the master data.
-    employee = get_employee(db, termination.employee_id)
-    if employee:
-        update_employee(
-            db,
-            employee,
-            EmployeeUpdate(status="Terminated"),
-        )
-    record_audit(db, current_user, "complete_termination", "Termination", termination.id)
+    try:
+        crud.record_last_day(db, termination, current_user.id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    record_audit(db, current_user, "record_last_day", "Termination", termination.id)
     # The exit is closed: full-and-final follows, and the employee is told.
     _notify_termination(
         db, termination.employee_id, "success", "offboarding",
@@ -193,6 +203,18 @@ def complete_termination(
     )
     db.commit()
     return crud.get_termination(db, termination.id)
+
+
+@router.post("/terminations/{termination_id}/complete", response_model=TerminationOut, operation_id="offboardingCreateOffboardingterminationscomplete")
+def complete_termination(
+    termination_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles(*ADMIN_ROLES)),
+) -> Any:
+    # Compatibility alias for the last-day action: completing a termination
+    # IS recording the last day, so both routes run the single separated
+    # path (actor + timestamp + the one employee flip), never a second one.
+    return record_last_day(termination_id=termination_id, db=db, current_user=current_user)
 
 
 @router.post("/terminations/{termination_id}/cancel", response_model=TerminationOut, operation_id="offboardingCreateOffboardingterminationscancel")

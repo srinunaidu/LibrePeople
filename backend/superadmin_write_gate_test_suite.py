@@ -27,12 +27,16 @@ os.environ["ENVIRONMENT"] = "development"
 os.environ["LOG_LEVEL"] = "CRITICAL"
 os.environ["LOGIN_RATE_LIMIT_ATTEMPTS"] = "1000"
 os.environ["LOGIN_RATE_LIMIT_WINDOW_SECONDS"] = "300"
+os.environ["FIELD_ENCRYPTION_KEYS"] = "lp-test-key:local-test-field-encryption-secret-0123456789"
+os.environ["FIELD_ENCRYPTION_ACTIVE_KEY_ID"] = "lp-test-key"
 
 from fastapi.testclient import TestClient  # noqa: E402
 
+import pyotp  # noqa: E402
 from app.main import app  # noqa: E402
 from app.core.database import Base, engine, SessionLocal  # noqa: E402
-from app.core.security import get_password_hash  # noqa: E402
+from app.core.mfa import generate_totp_secret  # noqa: E402
+from app.core.security import encrypt_secret, get_password_hash  # noqa: E402
 from app.models.user import User  # noqa: E402
 
 Base.metadata.create_all(bind=engine)
@@ -44,6 +48,9 @@ USERS = {
     "wg_hr": "HR",
     "wg_assoc": "Associate",
 }
+#: Fixture TOTP secrets: the logins below answer 202 mfa_required (access
+#: None, challenge-only) and finish at the challenge.
+_WG_SECRETS = {name: generate_totp_secret() for name in USERS}
 
 _db = SessionLocal()
 for _name, _role in USERS.items():
@@ -64,6 +71,7 @@ for _name, _role in USERS.items():
             is_active=True,
             mfa_enabled=True,
             must_change_password=False,
+            mfa_secret_hash=encrypt_secret(_WG_SECRETS[_name]),
         )
     )
 _db.commit()
@@ -90,6 +98,15 @@ def login(username: str, password: str = PASSWORD) -> dict:
         "/api/v1/auth/login",
         json={"username": username, "password": password},
     )
+    if r.status_code == 202 and r.json().get("mfa_required"):
+        assert r.json().get("access_token") is None, "challenge must carry no session token"
+        r = client.post(
+            "/api/v1/auth/mfa/challenge",
+            json={
+                "mfa_token": r.json()["mfa_token"],
+                "totp_code": pyotp.TOTP(_WG_SECRETS[username]).now(),
+            },
+        )
     if r.status_code != 200:
         raise SystemExit(f"setup: login failed for {username}: {r.status_code} {r.text[:200]}")
     return {"Authorization": f"Bearer {r.json()['access_token']}"}

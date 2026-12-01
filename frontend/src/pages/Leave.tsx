@@ -26,11 +26,12 @@ export default function Leave() {
   const { user } = useAuth()
   const tenantNav = useTenantNav()
   // Mirrors backend/app/api/v1/endpoints/leave.py: leave-type creation
-  // (`:67→ADMIN_ROLES`) and entitlement assignment (`:241→ADMIN_ROLES`) are
-  // admin-only; request approve/reject (`:303/:356→MANAGER_ROLES`) is
-  // manager-and-above; balances and requests are read by WORKFORCE_ROLES
-  // (SuperAdmin, HR, Manager, Associate) — a PayrollViewer is outside that
-  // set and cannot load balances at all.
+  // (`:67→ADMIN_ROLES`) and entitlement assignment are admin-only;
+  // approve/reject decisions go through the shared approval queue
+  // (`/approvals/by-subject/leave_request/...`, re-routed server-side per
+  // FN-01) under MANAGER_ROLES; balances and requests are read by
+  // WORKFORCE_ROLES (SuperAdmin, HR, Manager, Associate) — a PayrollViewer
+  // is outside that set and cannot load balances at all.
   const isAdmin = user?.role === "SuperAdmin" || user?.role === "HR"
   const isManager = isAdmin || user?.role === "Manager"
   const isWorkforce =
@@ -138,13 +139,13 @@ export default function Leave() {
     return ""
   }
 
-  const runBulk = async (verbPast: string, endpoint: (id: number) => string) => {
+  const runBulk = async (verbPast: string, endpoint: (id: number) => string, body?: unknown) => {
     const pending = requests.filter((r) => selectedIds.has(r.id) && r.status === "Pending")
     if (pending.length === 0) return
     setError("")
     setNotice("")
     const ids = pending.map((r) => r.id)
-    const results = await Promise.allSettled(ids.map((id) => api.post(endpoint(id))))
+    const results = await Promise.allSettled(ids.map((id) => api.post(endpoint(id), body ?? {})))
     const { failures, notice: bulkNotice, error: bulkError } = summarizeBulk(ids, results, verbPast, "request")
     // Keep failures selected so the operator can adjust and retry them.
     setSelectedIds(new Set(failures.map((f) => f.id)))
@@ -153,9 +154,16 @@ export default function Leave() {
     if (bulkError) setError(bulkError)
   }
 
-  const handleBulkApprove = () => runBulk("Approved", (id) => `/leave/requests/${id}/approve`)
+  // All decisions go through the shared approval queue (one queue, §5.7):
+  // per-module approve routes are re-routed server-side and direct decides
+  // without a shared row are refused — the queue is the only path.
+  const queueApprove = (id: number) => `/approvals/by-subject/leave_request/${id}/approve`
+  const queueReject = (id: number) => `/approvals/by-subject/leave_request/${id}/reject`
 
-  const handleBulkReject = () => runBulk("Rejected", (id) => `/leave/requests/${id}/reject`)
+  const handleBulkApprove = () => runBulk("Approved", queueApprove)
+  // A rejection always carries a note (required by the shared record);
+  // the queue screen collects a per-item note, bulk uses an explicit one.
+  const handleBulkReject = () => runBulk("Rejected", queueReject, { note: "Rejected in bulk from the Leave list" })
 
   const pending = requests.filter((r) => r.status === "Pending").length
   const approvedDays = requests
@@ -461,11 +469,11 @@ export default function Leave() {
                     {r.status === "Pending" && isManager && (
                       <>
                         <Button variant="primary" size="xs" className="min-h-[44px]" disabled={busy === `ap${r.id}`}
-                          onClick={() => act(`ap${r.id}`, () => api.post(`/leave/requests/${r.id}/approve`), "Approved")}>
+                          onClick={() => act(`ap${r.id}`, () => api.post(queueApprove(r.id)), "Approved")}>
                           Approve
                         </Button>
                         <Button variant="ghost" size="xs" className="min-h-[44px]" disabled={busy === `rj${r.id}`}
-                          onClick={() => act(`rj${r.id}`, () => api.post(`/leave/requests/${r.id}/reject`), "Rejected")}>
+                          onClick={() => act(`rj${r.id}`, () => api.post(queueReject(r.id), { note: "Rejected from the Leave list" }), "Rejected")}>
                           Reject
                         </Button>
                       </>

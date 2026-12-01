@@ -25,7 +25,7 @@ export { PendingVerificationAlert } from "@/components/ui/PendingVerificationAle
  * ------------------------------------------------------------------ */
 
 /* ------------------------------------------------------------------ *
- * Alerts — 360 design: mk-card with tone accents
+ * Alerts — 360 design: surface card with tone accents
  * ------------------------------------------------------------------ */
 
 const alertToneClasses: Record<string, string> = {
@@ -50,7 +50,7 @@ export function Alert({
 }) {
   const Icon = tone === "success" ? IconCheck : tone === "error" ? IconAlert : tone === "warning" ? IconAlert : IconInfo
   return (
-    <div className={`mk-card p-4 ${alertToneClasses[tone]} mk-reveal ${className ?? ""}`} role={tone === "error" ? "alert" : "status"}>
+    <div className={`card p-4 ${alertToneClasses[tone]} ${className ?? ""}`} role={tone === "error" ? "alert" : "status"}>
       <div className="flex items-start gap-3">
         <Icon className="w-5 h-5 mt-0.5 shrink-0 text-fg" />
         <div className="flex-1 min-w-0">
@@ -64,7 +64,7 @@ export function Alert({
 }
 
 /* ------------------------------------------------------------------ *
- * Empty state — 360 design: mk-card centered
+ * Empty state — 360 design: surface card centered
  * Illustration + primary CTA + learn more pattern for list pages.
  * ------------------------------------------------------------------ */
 
@@ -90,7 +90,7 @@ export function EmptyState({
   className?: string
 }) {
   return (
-    <div className={cn("mk-card p-8 text-center mk-reveal", className)}>
+    <div className={cn("card p-8 text-center", className)}>
       {illustration && <div className="mx-auto mb-4">{illustration}</div>}
       {icon && !illustration && <span className="icon-tile icon-tile-slate mx-auto mb-4">{icon}</span>}
       <p className="mk-h2 text-fg mb-2">{title}</p>

@@ -9,9 +9,14 @@ class ClientCreate(BaseModel):
     slug: str
     industry: Optional[str] = None
     country: Optional[str] = None
-    timezone: str = "UTC"
-    locale: str = "en"
-    currency: Optional[str] = None  # ISO 4217
+    #: §5.1 identity: registered entity name + product display name.
+    #: Both fall back to ``name`` at read time when unset.
+    legal_name: Optional[str] = None
+    display_name: Optional[str] = None
+    #: India-first install defaults (§5.1).
+    timezone: str = "Asia/Kolkata"
+    locale: str = "en-IN"
+    currency: Optional[str] = "INR"  # ISO 4217
     date_format: Optional[str] = None
     working_week: Optional[str] = None
     primary_color: str = "#2563EB"
@@ -24,6 +29,8 @@ class ClientCreate(BaseModel):
 
 class ClientUpdate(BaseModel):
     name: Optional[str] = None
+    legal_name: Optional[str] = None
+    display_name: Optional[str] = None
     industry: Optional[str] = None
     country: Optional[str] = None
     timezone: Optional[str] = None

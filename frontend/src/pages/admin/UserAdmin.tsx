@@ -243,6 +243,10 @@ export default function UserAdmin() {
               { key: "role", header: "Role", accessor: (u) => <StatusPill status={u.role} /> },
               { key: "active", header: "Active", accessor: (u) => (u.is_active ? "Yes" : "No") },
               { key: "mcp", header: "Must change password", accessor: (u) => (u.must_change_password ? "Yes" : "No") },
+              // MFA enrol gate surface (read-only): shows whether the
+              // account completed enrol → confirm. Enforcement itself is
+              // server-side (deps.py refuses unenrolled enforced roles).
+              { key: "mfa", header: "MFA", accessor: (u) => (u.mfa_enabled ? "Enrolled" : "Not enrolled") },
               {
                 key: "actions",
                 header: "Actions",

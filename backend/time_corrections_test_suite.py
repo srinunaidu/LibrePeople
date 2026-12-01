@@ -234,9 +234,18 @@ r = client.post(
 REJECT_ID = r.json()["id"] if r.status_code == 201 else None
 check("a second correction is filed", r.status_code == 201, f"got {r.status_code}: {r.text[:200]}")
 
-r = client.post(f"/api/v1/time/corrections/{REJECT_ID}/reject", headers=H_MGR)
+r = client.post(
+    f"/api/v1/time/corrections/{REJECT_ID}/reject",
+    headers=H_MGR,
+    json={"note": "not needed: the clock record is correct"},
+)
 check("the correction is rejected", r.status_code == 200, f"got {r.status_code}: {r.text[:200]}")
 check("the rejection records who decided", r.json().get("status") == "Rejected", f"got {r.json().get('status')}")
+check(
+    "the rejection stores the mandatory note",
+    (r.json().get("decision_note") or "") != "",
+    f"got {r.json().get('decision_note')}",
+)
 
 r = client.get(f"/api/v1/time/entries/{ENTRY_2}", headers=H_HR)
 entry2 = r.json()

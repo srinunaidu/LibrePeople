@@ -71,6 +71,9 @@ RST_A_PW = "StepUpRstLock123!"
 TGT_PW = "StepUpTarget12345!"
 
 _rst_secret = generate_totp_secret()
+_imp_a_secret = generate_totp_secret()
+_imp_b_secret = generate_totp_secret()
+_imp_c_secret = generate_totp_secret()
 
 db = SessionLocal()
 # NB: SuperAdmins must be MFA-enrolled or the shared role gate refuses them
@@ -79,16 +82,19 @@ db.add(User(
     username="su_imp_a", email="su_imp_a@example.test",
     hashed_password=get_password_hash(IMP_A_PW),
     role="SuperAdmin", is_active=True, mfa_enabled=True,
+    mfa_secret_hash=encrypt_secret(_imp_a_secret),
 ))
 db.add(User(
     username="su_imp_b", email="su_imp_b@example.test",
     hashed_password=get_password_hash(IMP_B_PW),
     role="SuperAdmin", is_active=True, mfa_enabled=True,
+    mfa_secret_hash=encrypt_secret(_imp_b_secret),
 ))
 db.add(User(
     username="su_imp_c", email="su_imp_c@example.test",
     hashed_password=get_password_hash(IMP_C_PW),
     role="SuperAdmin", is_active=True, mfa_enabled=True,
+    mfa_secret_hash=encrypt_secret(_imp_c_secret),
 ))
 db.add(User(
     username="su_rst_a", email="su_rst_a@example.test",
@@ -111,6 +117,16 @@ for _name in ("step_tgt_rst", "step_tgt_rst2", "step_tgt_rst3", "step_tgt_rst4")
 db.commit()
 db.close()
 
+#: Fixture TOTP secrets for accounts that enrolled a real second factor
+#: (mfa_secret_hash set). Their logins answer 202 mfa_required and finish
+#: through the challenge above.
+_CHALLENGE_SECRETS = {
+    "su_rst_a": _rst_secret,
+    "su_imp_a": _imp_a_secret,
+    "su_imp_b": _imp_b_secret,
+    "su_imp_c": _imp_c_secret,
+}
+
 client = TestClient(app, raise_server_exceptions=False)
 
 API = "/api/v1"
@@ -121,7 +137,22 @@ def api(path: str) -> str:
 
 
 def login(username: str, password: str):
-    return client.post(api("/auth/login"), json={"username": username, "password": password})
+    r = client.post(api("/auth/login"), json={"username": username, "password": password})
+    if r.status_code == 202 and r.json().get("mfa_required"):
+        # Wave 5: an enrolled second factor finishes login at
+        # POST /auth/mfa/challenge — the password step mints no session
+        # tokens. The fixture secret below stands in for the
+        # authenticator app.
+        secret = _CHALLENGE_SECRETS.get(username)
+        assert secret is not None, f"no fixture TOTP secret for {username}"
+        return client.post(
+            api("/auth/mfa/challenge"),
+            json={
+                "mfa_token": r.json()["mfa_token"],
+                "totp_code": pyotp.TOTP(secret).now(),
+            },
+        )
+    return r
 
 
 def user(name: str) -> User:
@@ -250,7 +281,8 @@ check(
 r = login("su_imp_a", IMP_A_PW)
 check(
     "(a) the correct password is refused at /login while locked",
-    r.status_code == 403,
+    r.status_code == 401
+    and r.json().get("error", {}).get("message") == "Incorrect username or password",
     f"got {r.status_code}: {r.text[:120]}",
 )
 r = imp(HA, IMP_A_PW)
@@ -317,7 +349,8 @@ check(
 r = login("su_rst_a", RST_A_PW)
 check(
     "(d) the correct password is refused at /login while locked",
-    r.status_code == 403,
+    r.status_code == 401
+    and r.json().get("error", {}).get("message") == "Incorrect username or password",
     f"got {r.status_code}: {r.text[:120]}",
 )
 r = good_reset("step_tgt_rst", HR)

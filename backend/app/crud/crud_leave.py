@@ -31,6 +31,40 @@ from app.schemas.leave import (
 from app.services import leave as ledger
 
 
+class OverlappingRequest(ValueError):
+    """An overlapping request exists for the employee/date-range."""
+
+
+#: Reference type of a manual entitlement grant: a ledger copy flagged as
+#: manual (FN-10). Distinct from policy accrual/entitlement references so a
+#: manual grant is always distinguishable from an automatic one.
+MANUAL_GRANT_REFERENCE = "manual_grant"
+
+
+def find_overlap(
+    db: Session,
+    employee_id: int,
+    start: date,
+    end: date,
+    exclude_id: int | None = None,
+) -> LeaveRequest | None:
+    """A live request overlapping the range, if one exists.
+
+    Overlap is inclusive on both ends: a request ending on the new start
+    date overlaps it; an adjacent range (end < start) does not. Cancelled
+    and rejected requests no longer hold the range.
+    """
+    query = db.query(LeaveRequest).filter(
+        LeaveRequest.employee_id == employee_id,
+        LeaveRequest.status.in_(["Pending", "Approved"]),
+        LeaveRequest.start_date <= end,
+        LeaveRequest.end_date >= start,
+    )
+    if exclude_id is not None:
+        query = query.filter(LeaveRequest.id != exclude_id)
+    return query.order_by(LeaveRequest.id).first()
+
+
 # --- Leave types ------------------------------------------------------------ #
 
 def get_leave_type(db: Session, leave_type_id: int) -> LeaveType | None:
@@ -213,6 +247,11 @@ def pending_days(db: Session, employee_id: int, leave_type_id: int, year: int) -
 def create_request(db: Session, payload: LeaveRequestCreate) -> LeaveRequest:
     if payload.end_date < payload.start_date:
         raise ValueError("end_date must be after start_date")
+    if find_overlap(db, payload.employee_id, payload.start_date, payload.end_date):
+        raise OverlappingRequest(
+            "an overlapping pending or approved request already exists for "
+            "this employee and date range"
+        )
     db_obj = LeaveRequest(
         employee_id=payload.employee_id,
         leave_type_id=payload.leave_type_id,
@@ -278,6 +317,19 @@ def decide_request(
     days = Decimal(str(db_obj.working_days or 0))
 
     if days > 0:
+        # Balance-apply-once: a usage row for this request already exists
+        # (retry, double-click, re-approve), so the balance is already moved
+        # and nothing is posted again. The request is converged to Approved
+        # without touching the ledger twice.
+        if ledger.request_usage(db, db_obj) is not None:
+            db_obj.status = "Approved"
+            db_obj.decided_by = decided_by
+            db_obj.decided_at = datetime.utcnow()
+            db_obj.balance_applied = True
+            db.add(db_obj)
+            db.flush()
+            db.refresh(db_obj)
+            return db_obj
         balance = ledger.find_balance(
             db, db_obj.employee_id, db_obj.leave_type_id, db_obj.start_date.year
         )
@@ -314,14 +366,30 @@ def decide_request(
 
 
 def cancel_request(
-    db: Session, db_obj: LeaveRequest, cancelled_by: int | None = None) -> LeaveRequest:
+    db: Session, db_obj: LeaveRequest, cancelled_by: int | None = None,
+    allow_approved: bool = False) -> LeaveRequest:
     """Cancel a request, giving the days back with a row of its own.
 
     The history is rows and never deletions: the usage row the approval
     wrote stays, and the cancellation is another row beside it. A request
     that was never posted to the ledger has nothing to reverse, and the
     cancellation is refused rather than inventing a movement.
+
+    Cancelling an *approved* request is HR-only (``allow_approved``): the
+    endpoint passes it for HR/SuperAdmin and the refusal below keeps
+    requesters and managers from cancelling approved leave.
     """
+    if db_obj.status == "Pending":
+        pass
+    elif db_obj.status == "Approved" and not allow_approved:
+        raise ledger.LedgerError(
+            "only HR may cancel an approved request"
+        )
+    elif db_obj.status not in ("Pending", "Approved"):
+        raise ledger.LedgerError(
+            f"only pending or approved requests can be cancelled "
+            f"(request {db_obj.id} is '{db_obj.status}')"
+        )
     if db_obj.status == "Approved":
         balance = ledger.find_balance(
             db, db_obj.employee_id, db_obj.leave_type_id, db_obj.start_date.year
@@ -338,3 +406,119 @@ def cancel_request(
     db.flush()
     db.refresh(db_obj)
     return db_obj
+
+
+# --- Manual entitlement grants (FN-10, manual copy only) ------------------- #
+
+def manual_grant(
+    db: Session,
+    *,
+    employee_id: int,
+    leave_type_id: int,
+    entitlement_year: int,
+    days,
+    created_by: int | None = None,
+    description: str | None = None,
+):
+    """Grant leave days as a manual ledger copy (FN-10).
+
+    The only grant path in this tier: no accrual job or scheduler is
+    involved. The grant is an ``ADJUSTMENT`` row with reference type
+    ``manual_grant`` so it reads as a manual copy beside policy accruals.
+    A missing balance is created empty beside its first row, and a grant
+    of zero days is refused. Nothing here commits.
+    """
+    from decimal import Decimal as _Decimal
+
+    amount = _Decimal(str(days))
+    if amount == 0:
+        raise ledger.LedgerError("a manual grant of zero days records nothing")
+    if amount < 0:
+        raise ledger.LedgerError("a manual grant must be positive")
+    balance = ledger.find_balance(db, employee_id, leave_type_id, entitlement_year)
+    if balance is None:
+        balance = LeaveBalance(
+            employee_id=employee_id,
+            leave_type_id=leave_type_id,
+            entitlement_year=entitlement_year,
+            entitled_days=_Decimal("0"),
+            carried_over_days=_Decimal("0"),
+            used_days=_Decimal("0"),
+        )
+        db.add(balance)
+        db.flush()
+    entry = ledger.post_entry(
+        db,
+        balance,
+        LeaveLedgerEntryType.ADJUSTMENT,
+        amount,
+        reference_type=MANUAL_GRANT_REFERENCE,
+        reference_id=None,
+        description=(
+            f"Manual grant (FN-10){(': ' + description) if description else ''}"
+        ),
+        created_by=created_by,
+    )
+    db.flush()
+    db.refresh(balance)
+    return entry
+
+
+# --- Shared-approval backfill ---------------------------------------------- #
+
+def backfill_approvals(db: Session) -> dict:
+    """Create shared approval rows for pre-queue leave requests.
+
+    Additive and idempotent: requests that already carry an approval row
+    are skipped. Pending requests get pending rows; approved/rejected
+    requests get decided rows mirroring decided_at/decided_by; cancelled
+    requests whose usage was reversed get approved rows (they were
+    approved), others get rejected rows marked as backfilled. Nothing here
+    commits.
+    """
+    from app.models.approval import Approval, ApprovalStatus, ApprovalSubject
+
+    stats = {"pending": 0, "approved": 0, "rejected": 0, "skipped": 0}
+    for req in db.query(LeaveRequest).all():
+        if req.approval_id is not None:
+            existing = db.query(Approval).filter(Approval.id == req.approval_id).first()
+            if existing is not None:
+                stats["skipped"] += 1
+                continue
+        if req.status == "Pending":
+            status, note = ApprovalStatus.PENDING, None
+            stats["pending"] += 1
+        elif req.status == "Approved":
+            status, note = ApprovalStatus.APPROVED, "backfilled: approved before the shared queue"
+            stats["approved"] += 1
+        elif req.status == "Rejected":
+            status, note = ApprovalStatus.REJECTED, "backfilled: rejected before the shared queue"
+            stats["rejected"] += 1
+        elif req.status == "Cancelled":
+            if ledger.request_usage(db, req) is not None:
+                status = ApprovalStatus.APPROVED
+                note = "backfilled: approved, then cancelled (usage reversed)"
+                stats["approved"] += 1
+            else:
+                status = ApprovalStatus.REJECTED
+                note = "backfilled: cancelled before approval"
+                stats["rejected"] += 1
+        else:
+            stats["skipped"] += 1
+            continue
+        row = Approval(
+            tenant_id=req.tenant_id,
+            subject_type=ApprovalSubject.LEAVE_REQUEST,
+            subject_id=req.id,
+            status=status,
+            note=note,
+            acted_at=req.decided_at if status != ApprovalStatus.PENDING else None,
+            approver_id=req.decided_by if status != ApprovalStatus.PENDING else None,
+            requester_id=None,
+        )
+        db.add(row)
+        db.flush()
+        req.approval_id = row.id
+        db.add(req)
+    db.flush()
+    return stats

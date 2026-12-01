@@ -61,3 +61,32 @@ export async function fetchAllEmployees(
 
   return { items, total, complete: items.length >= total }
 }
+
+export interface PeopleSearchParams {
+  search?: string
+  department_id?: number
+  status?: string
+  page_size?: number
+}
+
+/**
+ * One debounced typeahead read for the searchable people picker.
+ *
+ * The picker never loads the whole directory: every keystroke (debounced by
+ * the caller) becomes a server `search` against `GET /employees`, and the
+ * option binds the employee's numeric `id` — never a pasted email, never a
+ * free-text id. The server applies visibility before the count, so the
+ * options are already the rows this caller may see.
+ */
+export async function searchEmployees(
+  params: PeopleSearchParams = {},
+): Promise<Employee[]> {
+  const data = await fetchEmployeePage({
+    search: params.search?.trim() || undefined,
+    department_id: params.department_id,
+    status: params.status || undefined,
+    page: 1,
+    page_size: params.page_size ?? 20,
+  })
+  return data.items
+}

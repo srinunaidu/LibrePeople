@@ -138,14 +138,19 @@ class AdminPasswordSetRequest(BaseModel):
 
 
 class LoginResponse(BaseModel):
-    access_token: str
+    access_token: str | None = None
     token_type: str = "bearer"
-    expires_in: int
-    refresh_token: str
-    role: str
-    username: str
+    expires_in: int | None = None
+    refresh_token: str | None = None
+    role: str | None = None
+    username: str | None = None
     must_change_password: bool = False
     mfa_enabled: bool = False
+    #: True on the 202 login answer that carries a challenge token instead
+    #: of a session. The client redeems ``mfa_token`` at
+    #: POST /auth/mfa/challenge; only that response carries session tokens.
+    mfa_required: bool = False
+    mfa_token: str | None = None
 
 
 class MFAEnrollResponse(BaseModel):

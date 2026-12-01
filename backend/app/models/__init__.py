@@ -24,6 +24,8 @@ from .scheduling import ShiftTemplate, RosterEntry, RosterVersion, ShiftSwap
 
 from .leave import LeaveLedgerEntryType, LeaveType, LeaveBalance, LeaveLedger, LeaveRequest
 
+from .approval import Approval, ApprovalDelegation, ApprovalStatus, ApprovalSubject
+
 from .payroll import PayrollPeriod, PayComponent, EmployeePayProfile, PayRun, PaySlip
 
 from .performance import Goal, PerformanceReview, ReviewFeedback, CompensationBand, MeritCycle, MeritAllocation
@@ -73,6 +75,7 @@ __all__ = [
     "TimeCorrectionRequest", "AttendancePeriodLock",
     "ShiftTemplate", "RosterEntry", "RosterVersion", "ShiftSwap",
     "LeaveLedgerEntryType", "LeaveType", "LeaveBalance", "LeaveLedger", "LeaveRequest",
+    "Approval", "ApprovalDelegation", "ApprovalStatus", "ApprovalSubject",
     "PayrollPeriod", "PayComponent", "EmployeePayProfile", "PayRun", "PaySlip",
     "Goal", "PerformanceReview", "ReviewFeedback", "CompensationBand", "MeritCycle", "MeritAllocation",
     "BenefitPlan", "BenefitEnrollment", "LifeEvent", "LeaveOfAbsence",

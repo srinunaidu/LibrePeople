@@ -206,6 +206,11 @@ export interface TimeCorrection {
   requested_by?: number | null
   decided_by?: number | null
   decided_at?: string | null
+  /** Decision audit: the note the decider left (required on rejection). */
+  decision_note?: string | null
+  /** Immutable before-snapshot: orig values are never overwritten. */
+  original_clock_in?: string | null
+  original_clock_out?: string | null
 }
 
 /** POST /time/period-locks/lock — a locked attendance period. */
@@ -317,6 +322,9 @@ export interface Termination {
   reason?: string
   status: string
   final_pay_amount?: number
+  // Wave7 last-day record: who marked the separation effective + when.
+  separated_by?: number | null
+  separated_at?: string | null
   items: OffboardingItem[]
 }
 
@@ -769,6 +777,8 @@ export interface FnfSettlement {
   leave_encashment_days: string
   gratuity_payable: string
   gratuity_eligible: boolean
+  /** Wave-6 honesty: "not_calculated" — gratuity is never paid through payroll (G2). */
+  gratuity?: string | null
   lop_recovery: string
   lop_days: string
   bonus_pro_rata: string

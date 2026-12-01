@@ -23,6 +23,8 @@ DB_PATH = os.path.join(tempfile.mkdtemp(prefix="hire_test_"), "hire_test.db")
 
 os.environ["DATABASE_URL"] = f"sqlite:///{DB_PATH}"
 os.environ["SECRET_KEY"] = "local-test-secret-key-not-for-production-0123456789"
+os.environ["FIELD_ENCRYPTION_KEYS"] = "lp-test-key:local-test-field-encryption-secret-0123456789"
+os.environ["FIELD_ENCRYPTION_ACTIVE_KEY_ID"] = "lp-test-key"
 os.environ["MIGRATE_ON_STARTUP"] = "false"
 os.environ["BACKEND_CORS_ORIGINS"] = ""
 os.environ["ALLOW_SELF_REGISTRATION"] = "false"
@@ -37,7 +39,8 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from app.main import app  # noqa: E402
 from app.core.database import Base, SessionLocal, engine  # noqa: E402
-from app.core.security import get_password_hash  # noqa: E402
+from app.core.mfa import generate_totp_secret  # noqa: E402
+from app.core.security import encrypt_secret, get_password_hash  # noqa: E402
 from app.models.audit import AuditLog  # noqa: E402
 from app.models.department import Department  # noqa: E402
 from app.models.employee import Employee  # noqa: E402
@@ -51,13 +54,42 @@ from app.models.recruiting import (  # noqa: E402
 )
 from app.models.user import User  # noqa: E402
 
+# The contract's single pytest command collects every suite file into ONE
+# process, but each suite authors its own process (own temp DATABASE_URL).
+# Rebind the engine + session factory to this suite's URL so suites stay
+# isolated under the shared process. Production code is untouched.
+import app.api.deps as _iso_deps  # noqa: E402
+import app.core.database as _iso_db  # noqa: E402
+from sqlalchemy import create_engine as _iso_mkengine  # noqa: E402
+from sqlalchemy.orm import sessionmaker as _iso_mksessions  # noqa: E402
+from sqlalchemy.pool import NullPool as _iso_NullPool  # noqa: E402
+
+_iso_fresh = _iso_mkengine(
+    os.environ["DATABASE_URL"],
+    poolclass=_iso_NullPool,
+    connect_args={"check_same_thread": False},
+)
+_iso_db.engine = _iso_fresh
+_iso_db.SessionLocal = _iso_mksessions(autocommit=False, autoflush=False, bind=_iso_fresh)
+_iso_deps.SessionLocal = _iso_db.SessionLocal
+engine = _iso_fresh
+SessionLocal = _iso_db.SessionLocal
+
 Base.metadata.create_all(bind=engine)
+
+#: Fixture TOTP secret: hire_admin is MFA-enrolled, so the login answers
+#: 202 mfa_required (challenge-only, no session token) and H() finishes
+#: the challenge with the authenticator code.
+_HIRE_ADMIN_SECRET = generate_totp_secret()
 
 session = SessionLocal()
 session.add(User(
     username="hire_admin", email="hire_admin@example.com",
     hashed_password=get_password_hash("HirePass12345"),
+    # MFA-enrolled like every privileged account in the MFA-enforced
+    # world; H() below finishes the challenge to get a session token.
     role="SuperAdmin", is_active=True, mfa_enabled=True,
+    mfa_secret_hash=encrypt_secret(_HIRE_ADMIN_SECRET),
 ))
 department = Department(name="Engineering", code="ENG")
 session.add(department)
@@ -111,10 +143,22 @@ def check(name: str, ok: bool, detail: str = "") -> None:
 
 
 def H() -> dict:
-    token = client.post(
+    import pyotp as _hire_pyotp
+
+    r = client.post(
         "/api/v1/auth/login",
         json={"username": "hire_admin", "password": "HirePass12345"},
-    ).json()["access_token"]
+    )
+    if r.status_code == 202 and r.json().get("mfa_required"):
+        assert r.json().get("access_token") is None
+        r = client.post(
+            "/api/v1/auth/mfa/challenge",
+            json={
+                "mfa_token": r.json()["mfa_token"],
+                "totp_code": _hire_pyotp.TOTP(_HIRE_ADMIN_SECRET).now(),
+            },
+        )
+    token = r.json()["access_token"]
     return {"Authorization": f"Bearer {token}"}
 
 
@@ -371,10 +415,39 @@ check("the letter names a fortnightly frequency",
 # --------------------------------------------------------------------------
 print()
 print("=" * 68)
+print("HIRE — wave7 criterion 2: onboarding tasks are concrete booleans")
+print("=" * 68)
+
+db = SessionLocal()
+try:
+    tasks = db.query(OnboardingTask).all()
+finally:
+    db.close()
+check("every hire task has a non-empty title",
+      all((t.title or "").strip() for t in tasks),
+      f"{len(tasks)} tasks")
+check("every hire task carries a boolean completion flag defaulting to false",
+      all(t.is_completed is False for t in tasks),
+      str([(t.id, t.is_completed) for t in tasks][:5]))
+check("no hire task invents a completion actor before completion",
+      all(t.completed_by is None and t.completed_at is None for t in tasks),
+      "actor/time recorded without a completion")
+
+# --------------------------------------------------------------------------
+print()
+print("=" * 68)
 print(f"==== HIRE SUITE: {RESULTS['pass']} passed, {RESULTS['fail']} failed ====")
 if FAILURES:
     print("\nFailures:")
     for name, detail in FAILURES:
         print(f"  - {name}: {detail}")
 print("=" * 68)
-raise SystemExit(1 if RESULTS["fail"] else 0)
+if __name__ == "__main__":
+    raise SystemExit(1 if RESULTS["fail"] else 0)
+elif RESULTS["fail"]:
+    # Under pytest the module is imported (not __main__): a failed check
+    # must still fail the gate, so surface it as a collection error.
+    raise AssertionError(
+        "HIRE SUITE failures: "
+        + "; ".join(f"{name}: {detail}" for name, detail in FAILURES)
+    )

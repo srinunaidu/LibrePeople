@@ -1,14 +1,10 @@
 import { cn } from "@/lib/utils"
-import { Sparkline, TrendIndicator } from "./sparkline"
 
 interface KPICardProps {
   label: string
   value: string | number
   icon?: React.ReactNode
   tone?: "brand" | "teal" | "green" | "violet" | "amber" | "rose" | "slate"
-  sparklineData?: number[]
-  trendValue?: number
-  trendLabel?: string
   hint?: string
   loading?: boolean
   error?: boolean
@@ -33,9 +29,6 @@ export function KPICard({
   value,
   icon,
   tone = "brand",
-  sparklineData,
-  trendValue,
-  trendLabel,
   hint,
   loading,
   error,
@@ -46,7 +39,7 @@ export function KPICard({
   const [railClass, iconClass] = toneClasses[tone].split(" ")
 
   const baseClasses = cn(
-    "mk-card p-5 relative overflow-hidden mk-reveal",
+    "card p-5 relative overflow-hidden",
     onClick && "cursor-pointer",
     className
   )
@@ -97,13 +90,7 @@ export function KPICard({
         <div className="min-w-0">
           <p className="mk-kicker text-fg-muted">{label}</p>
           <p className="stat-value">{value}</p>
-          {(sparklineData || trendValue !== undefined) && (
-            <div className="mt-2 flex items-end gap-2">
-              {sparklineData && <Sparkline data={sparklineData} color={tone as any} width={80} height={28} />}
-              {trendValue !== undefined && <TrendIndicator value={trendValue} label={trendLabel} />}
-            </div>
-          )}
-          {hint && !sparklineData && !trendValue && (
+          {hint && (
             <p className="text-sm text-fg-muted mt-1">{hint}</p>
           )}
         </div>

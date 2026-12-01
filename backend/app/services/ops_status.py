@@ -76,6 +76,24 @@ def collect_backup(now: datetime | None = None) -> dict[str, Any]:
         "schedule": settings.BACKUP_SCHEDULE or "manual",
         "last_success_at": last_success,
         "stale": stale,
+        # Last proven restore drill (wave7, criterion 8). Operator-recorded
+        # env (BACKUP_LAST_DRILL_*); None when no drill has been recorded.
+        # Never invented: an unrecorded drill is null, not a healthy guess.
+        "last_drill": _collect_last_drill(),
+    }
+
+
+def _collect_last_drill() -> dict[str, Any] | None:
+    """Report the last proven restore drill, if one was recorded."""
+    from app.core.config import settings
+
+    at_raw = (settings.BACKUP_LAST_DRILL_AT or "").strip()
+    if not at_raw:
+        return None
+    return {
+        "at": _parse_dt(at_raw),
+        "target": (settings.BACKUP_LAST_DRILL_TARGET or "").strip() or None,
+        "result": (settings.BACKUP_LAST_DRILL_RESULT or "").strip() or None,
     }
 
 
@@ -173,6 +191,7 @@ def collect_status(db) -> dict[str, Any]:
             "schedule": backup["schedule"],
             "last_success_at": backup["last_success_at"],
             "stale": backup["stale"],
+            "last_drill": backup["last_drill"],
         },
         "warnings": warnings,
         "checked_at": datetime.now(timezone.utc),

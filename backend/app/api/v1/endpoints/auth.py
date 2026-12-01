@@ -19,16 +19,21 @@ Security notes
   :func:`app.api.deps.get_current_active_user`.
 * Every refresh token is rotated on use. Presenting a rotated token revokes
   the whole token family.
+* An account with an enrolled second factor does not get session tokens
+  from ``/login``: it gets a short-lived challenge token (HTTP 202
+  ``mfa_required``) redeemable only at ``/mfa/challenge``. The challenge
+  token is rejected as a session credential everywhere else.
 """
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
 
 from app.core.security import (
     create_access_token,
+    decode_token,
     get_password_hash,
     password_hash_needs_upgrade,
     verify_password,
@@ -109,6 +114,10 @@ def _generic_login_failure() -> HTTPException:
 #: password of a SuperAdmin account. HR administers everyone else.
 SUPERADMIN_ROLE = "SuperAdmin"
 
+#: Lifetime of the MFA challenge token issued at login (minutes). Short on
+#: purpose: it is a single login's second step, not a session.
+MFA_CHALLENGE_TOKEN_MINUTES = 5
+
 
 def _require_superadmin_to_manage(actor: User, target_role: str | None, new_role: str | None = None) -> None:
     """Refuse an HR (or other non-SuperAdmin) administrator touching SuperAdmin.
@@ -119,16 +128,6 @@ def _require_superadmin_to_manage(actor: User, target_role: str | None, new_role
     touches_superadmin = SUPERADMIN_ROLE in (target_role, new_role)
     if touches_superadmin and actor.role != SUPERADMIN_ROLE:
         raise forbidden("Your role does not permit this operation on a SuperAdmin account.")
-
-
-def _lockout_seconds_remaining(user: User) -> int:
-    until = user.locked_until
-    if until is None:
-        return 0
-    if until.tzinfo is None:
-        until = until.replace(tzinfo=timezone.utc)
-    remaining = (until - datetime.now(timezone.utc)).total_seconds()
-    return max(0, int(remaining))
 
 
 def _register_failed_login(db: Session, user: User) -> bool:
@@ -170,6 +169,7 @@ def _register_failed_login(db: Session, user: User) -> bool:
 def login(
     payload: LoginRequest,
     request: Request,
+    response: Response,
     db: Session = Depends(get_db),
 ) -> Any:
     # Brute-force throttling. Raises 429 when the budget for this IP is spent.
@@ -213,29 +213,35 @@ def login(
         db.commit()
         raise _generic_login_failure()
 
-    # The password is correct, so the account exists and it is safe to say so.
+    # The password is correct, so the account exists — but the response must
+    # not say so. An unknown username, a wrong password, an inactive account
+    # and a locked account (even with the correct password) all answer the
+    # same generic 401 with the same body, so a prober learns nothing about
+    # which names exist or what state they are in. What differs is
+    # server-side only: each case writes its own audit row.
     if not user.is_active:
-        raise HTTPException(status_code=400, detail="Inactive user")
+        record_audit(
+            db,
+            user,
+            "login_blocked_inactive",
+            "User",
+            user.id,
+            details="inactive",
+        )
+        db.commit()
+        raise _generic_login_failure()
 
     if user.is_locked():
-        remaining = _lockout_seconds_remaining(user)
         record_audit(
             db,
             user,
             "login_blocked_locked",
             "User",
             user.id,
-            details=f"retry_after_seconds={remaining}",
+            details="locked",
         )
         db.commit()
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=(
-                "This account is temporarily locked after repeated failed "
-                "sign-in attempts. Try again later."
-            ),
-            headers={"Retry-After": str(remaining)},
-        )
+        raise _generic_login_failure()
 
     # Successful sign-in: clear the counters and transparently upgrade a
     # legacy password hash to the current scheme.
@@ -250,6 +256,66 @@ def login(
     user.locked_until = None
     if password_hash_needs_upgrade(user.hashed_password):
         user.hashed_password = get_password_hash(payload.password)
+
+    if user.mfa_enabled:
+        # The account is flagged as MFA-enrolled, so the password alone must
+        # never mint a session: the response carries a short-lived challenge
+        # token and no access/refresh tokens. The client redeems it at
+        # POST /auth/mfa/challenge after the user passes the TOTP (or a
+        # recovery code); only the challenge response carries tokens.
+        #
+        # A flag without a verifiable secret fails closed with the same
+        # generic response as a bad password — it never falls through to
+        # build_token_pair. (The challenge endpoint refuses a secretless
+        # account the same way, so no half-open challenge is issued here
+        # that could never be redeemed.)
+        if not user.mfa_secret_hash:
+            record_audit(
+                db,
+                user,
+                "login_mfa_secret_missing",
+                "User",
+                user.id,
+            )
+            db.commit()
+            raise _generic_login_failure()
+        from app.core.security import decrypt_secret as _decrypt_login_secret
+
+        try:
+            _login_secret = _decrypt_login_secret(user.mfa_secret_hash)
+        except Exception:  # noqa: BLE001
+            _login_secret = None
+        if not _login_secret:
+            record_audit(
+                db,
+                user,
+                "login_mfa_secret_unreadable",
+                "User",
+                user.id,
+            )
+            db.commit()
+            raise _generic_login_failure()
+        mfa_token = create_access_token(
+            subject=user.username,
+            expires_delta=timedelta(minutes=MFA_CHALLENGE_TOKEN_MINUTES),
+            extra_claims={"purpose": "mfa_challenge"},
+        )
+        record_audit(db, user, "login_mfa_challenge_issued", "User", user.id)
+        db.commit()
+        response.status_code = status.HTTP_202_ACCEPTED
+        return {
+            "access_token": None,
+            "refresh_token": None,
+            "expires_in": None,
+            "role": user.role,
+            "username": user.username,
+            "must_change_password": bool(
+                getattr(user, "must_change_password", False)
+            ),
+            "mfa_enabled": True,
+            "mfa_required": True,
+            "mfa_token": mfa_token,
+        }
 
     pair = build_token_pair(db, user, request=request)
     record_audit(db, user, "login", "User", user.id)
@@ -549,6 +615,112 @@ def mfa_confirm(
     db.commit()
 
     return {"status": "mfa_enabled"}
+
+
+class MFAChallengeRequest(BaseModel):
+    """Redeem a login-time MFA challenge token for a session.
+
+    ``mfa_token`` is the 202 login answer's token (never a session token).
+    Exactly one proof is needed: the current TOTP code, or — when the
+    authenticator is lost — a single-use recovery code, which is consumed.
+    """
+
+    mfa_token: str
+    totp_code: str | None = None
+    recovery_code: str | None = None
+
+
+@router.post("/mfa/challenge", response_model=LoginResponse, operation_id="authChallengeMfa")
+def mfa_challenge(
+    payload: MFAChallengeRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> Any:
+    """Complete the MFA-required login the password started.
+
+    Verifies the challenge token (purpose ``mfa_challenge``, short-lived —
+    rejected as a session token everywhere else) and the second factor,
+    then issues the session tokens the login withheld. Failures answer the
+    same generic 401 as a bad password, so a prober learns nothing beyond
+    what the password step already told them.
+    """
+    from app.core.security import decrypt_secret
+
+    limiter.check("login", request, client_ip(request))
+
+    try:
+        data = decode_token(payload.mfa_token)
+    except Exception:  # noqa: BLE001
+        raise _generic_login_failure()
+    if not isinstance(data, dict) or data.get("purpose") != "mfa_challenge":
+        # A session token (or anything else) presented here is refused
+        # without saying which half was wrong.
+        raise _generic_login_failure()
+
+    user = db.query(User).filter(User.username == data.get("sub")).first()
+    if user is None or not user.is_active or user.is_locked():
+        raise _generic_login_failure()
+    if not user.mfa_enabled or not user.mfa_secret_hash:
+        raise _generic_login_failure()
+
+    ok = False
+    consumed_recovery = False
+    if payload.totp_code:
+        try:
+            secret = decrypt_secret(user.mfa_secret_hash)
+        except Exception:  # noqa: BLE001
+            secret = None
+        ok = bool(secret) and verify_totp_code(secret, payload.totp_code)
+    elif payload.recovery_code:
+        code_hashes = user.recovery_code_hashes()
+        remaining: list[str] = []
+        consumed = False
+        for h in code_hashes:
+            if not consumed and verify_recovery_code(payload.recovery_code, [h]):
+                consumed = True
+                continue
+            remaining.append(h)
+        if consumed:
+            ok = True
+            consumed_recovery = True
+            user.recovery_codes_hash = (
+                __import__("json").dumps(remaining) if remaining else None
+            )
+
+    if not ok:
+        limiter.record_failure("login", client_ip(request))
+        record_audit(
+            db,
+            user,
+            "mfa_challenge_failed",
+            "User",
+            user.id,
+            details=(
+                "recovery_code" if payload.recovery_code else "totp_code"
+            ),
+        )
+        db.commit()
+        raise _generic_login_failure()
+
+    # The second factor proved who is signing in: clear the counters (as a
+    # successful login does) and mint the session the login withheld.
+    limiter.reset("login", client_ip(request))
+    user.failed_login_count = 0
+    user.failed_login_window_started_at = None
+    user.locked_until = None
+    pair = build_token_pair(db, user, request=request)
+    record_audit(
+        db,
+        user,
+        "mfa_challenge_succeeded",
+        "User",
+        user.id,
+        details=(
+            "recovery_code_consumed" if consumed_recovery else "totp_code"
+        ),
+    )
+    db.commit()
+    return pair
 
 
 @router.post("/mfa/disable", operation_id="authDisableMfa")

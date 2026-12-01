@@ -56,6 +56,7 @@ export default function AssociateHome() {
   const [payslips, setPayslips] = useState<Payslip[]>([])
   const [tasks, setTasks] = useState<OnboardingTask[]>([])
   const [announcements, setAnnouncements] = useState<Announcement[]>([])
+  const [reloadKey, setReloadKey] = useState(0)
 
   useEffect(() => {
     let cancelled = false
@@ -83,14 +84,14 @@ export default function AssociateHome() {
         setAnnouncements(a.data || [])
         if (t) setTasks(t.data || [])
       } catch {
-        if (!cancelled) setError("We couldn't load your workspace. Please try again.")
+        if (!cancelled) setError("Couldn't load your workspace. Please try again.")
       } finally {
         if (!cancelled) setLoading(false)
       }
     }
     load()
     return () => { cancelled = true }
-  }, [user])
+  }, [user, reloadKey])
 
   const clockAction = async (action: "in" | "out") => {
     if (!employeeId) {
@@ -155,7 +156,27 @@ export default function AssociateHome() {
         description="Your personal workspace — clock, leave, shifts, payslips and tasks."
       />
 
-      {error && <Alert tone="error">{error}</Alert>}
+      {error && (
+        <Alert
+          tone="error"
+          title="Couldn't load your workspace"
+          action={
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => {
+                setError("")
+                setLoading(true)
+                setReloadKey((k) => k + 1)
+              }}
+            >
+              Retry
+            </Button>
+          }
+        >
+          {error}
+        </Alert>
+      )}
 
       {needs.length > 0 && <NeedsAction items={needs} />}
 
@@ -321,7 +342,7 @@ export default function AssociateHome() {
               <li key={a.id} className="px-5 py-4">
                 <div className="flex items-center gap-2 mb-1">
                   <span className="text-sm font-semibold text-fg">{a.title}</span>
-                  {a.priority === "high" && <span className="mk-chip">High priority</span>}
+                  {a.priority === "high" && <span className="badge badge-rose">High priority</span>}
                 </div>
                 <p className="text-sm text-fg-muted line-clamp-2">{a.content}</p>
               </li>

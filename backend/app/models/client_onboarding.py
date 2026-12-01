@@ -61,8 +61,17 @@ class Client(Base):
     #: migration 0030 backfilled it only where `country` already held a
     #: two-letter code; anything else stays empty until it is set.
     country_code: Mapped[str | None] = mapped_column(String(2), nullable=True)
-    timezone: Mapped[str] = mapped_column(String(60), default="UTC")
-    locale: Mapped[str] = mapped_column(String(10), default="en")
+    #: §5.1 company identity. ``name`` is the registry key; ``display_name``
+    #: is what the product shows (document title, shell) and ``legal_name``
+    #: is the registered entity name. Both default to ``name`` at read time
+    #: when unset, so rows predating 0057 keep serving without a backfill.
+    legal_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    display_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    #: India-first install defaults (§5.1): an install that stores nothing
+    #: formats en-IN / Asia/Kolkata / INR. Stored values are validated on
+    #: write (see client_onboarding endpoints); reads fall back in memory.
+    timezone: Mapped[str] = mapped_column(String(60), default="Asia/Kolkata")
+    locale: Mapped[str] = mapped_column(String(10), default="en-IN")
     # AD-03 tenant settings.
     currency: Mapped[str | None] = mapped_column(String(3), nullable=True)  # ISO 4217
     date_format: Mapped[str | None] = mapped_column(String(20), nullable=True)

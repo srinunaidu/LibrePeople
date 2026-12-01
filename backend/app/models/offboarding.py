@@ -29,6 +29,13 @@ class Termination(Base):
     final_pay_amount: Mapped[float | None] = mapped_column(Numeric(12, 2), nullable=True)
     initiated_by: Mapped[int | None] = mapped_column(Integer, ForeignKey("users.id"), nullable=True)
     initiated_at: Mapped[DateTime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    #: The last-day record (wave7 hire lane, criterion 3). The last working
+    #: day is a separated explicit action — not generic termination
+    #: create/update — and it is the only path that flips the employee to
+    #: a separated (inactive) state. It records who marked the separation
+    #: effective and when (UTC).
+    separated_by: Mapped[int | None] = mapped_column(Integer, ForeignKey("users.id"), nullable=True)
+    separated_at: Mapped[DateTime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     decided_by: Mapped[int | None] = mapped_column(Integer, ForeignKey("users.id"), nullable=True)
     decided_at: Mapped[DateTime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[DateTime | None] = mapped_column(DateTime(timezone=True), nullable=True)

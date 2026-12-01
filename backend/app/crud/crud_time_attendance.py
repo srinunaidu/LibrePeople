@@ -236,12 +236,51 @@ def submit_timesheet(db: Session, db_obj: Timesheet) -> Timesheet:
 
 
 def approve_timesheet(db: Session, db_obj: Timesheet, approver_id: int) -> Timesheet:
+    db_obj = approve_timesheet_nocommit(db, db_obj, approver_id)
+    db.commit()
+    db.refresh(db_obj)
+    return db_obj
+
+
+def approve_timesheet_nocommit(db: Session, db_obj: Timesheet, approver_id: int) -> Timesheet:
+    """Approve a submitted timesheet without committing.
+
+    The caller (the shared approval service) commits the timesheet update
+    together with the approval row, so the queue and the domain row can
+    never diverge. Approving a non-submitted timesheet is refused: without
+    a pending shared row there is no decision to record (no-bypass).
+    """
+    if db_obj.status != "Submitted":
+        raise ValueError(
+            f"Only submitted timesheets can be approved (timesheet {db_obj.id} is "
+            f"'{db_obj.status}')"
+        )
     db_obj.status = "Approved"
     db_obj.approved_by = approver_id
     db_obj.approved_at = datetime.utcnow()
     db.add(db_obj)
-    db.commit()
-    db.refresh(db_obj)
+    db.flush()
+    return db_obj
+
+
+def return_timesheet_nocommit(db: Session, db_obj: Timesheet, approver_id: int) -> Timesheet:
+    """Return a submitted timesheet for rework without committing.
+
+    A return is the shared record's rejection path for timesheets: the
+    status goes back to Draft (no status-column semantics change — the
+    approval row keeps the note and the acted-at), and the employee
+    resubmits. Nothing here commits.
+    """
+    if db_obj.status != "Submitted":
+        raise ValueError(
+            f"Only submitted timesheets can be returned (timesheet {db_obj.id} is "
+            f"'{db_obj.status}')"
+        )
+    db_obj.status = "Draft"
+    db_obj.approved_by = None
+    db_obj.approved_at = None
+    db.add(db_obj)
+    db.flush()
     return db_obj
 
 
@@ -339,6 +378,10 @@ def approve_correction(
     db_obj.status = "Approved"
     db_obj.decided_by = decided_by
     db_obj.decided_at = datetime.utcnow()
+    # Persist the before-snapshot: orig values are never overwritten, the
+    # correction preserves history beside the changed entry.
+    db_obj.original_clock_in = before_clock_in
+    db_obj.original_clock_out = before_clock_out
     db.add(entry)
     db.add(db_obj)
     db.commit()
@@ -426,3 +469,52 @@ def reopen_period(db: Session, spec: PeriodLockCreate, reopened_by: int | None =
     db.commit()
     db.refresh(existing)
     return existing
+
+
+# --- Shared-approval backfill ---------------------------------------------- #
+
+def backfill_approvals(db: Session) -> dict:
+    """Create shared approval rows for pre-queue timesheets.
+
+    Additive and idempotent: timesheets that already carry an approval row
+    are skipped. Submitted timesheets get pending rows; approved ones get
+    decided rows mirroring approved_at/approved_by; drafts are left alone
+    (nothing is pending for them). Nothing here commits.
+    """
+    from app.models.approval import Approval, ApprovalStatus, ApprovalSubject
+
+    stats = {"pending": 0, "approved": 0, "skipped": 0}
+    for sheet in db.query(Timesheet).all():
+        if sheet.approval_id is not None:
+            existing = db.query(Approval).filter(Approval.id == sheet.approval_id).first()
+            if existing is not None:
+                stats["skipped"] += 1
+                continue
+        if sheet.status == "Submitted":
+            status = ApprovalStatus.PENDING
+            stats["pending"] += 1
+            acted_at, approver_id, note = None, None, None
+        elif sheet.status == "Approved":
+            status = ApprovalStatus.APPROVED
+            stats["approved"] += 1
+            acted_at, approver_id = sheet.approved_at, sheet.approved_by
+            note = "backfilled: approved before the shared queue"
+        else:
+            stats["skipped"] += 1
+            continue
+        row = Approval(
+            tenant_id=sheet.tenant_id,
+            subject_type=ApprovalSubject.TIMESHEET,
+            subject_id=sheet.id,
+            status=status,
+            note=note,
+            acted_at=acted_at,
+            approver_id=approver_id,
+            requester_id=None,
+        )
+        db.add(row)
+        db.flush()
+        sheet.approval_id = row.id
+        db.add(sheet)
+    db.flush()
+    return stats

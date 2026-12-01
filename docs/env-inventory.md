@@ -32,7 +32,7 @@ Legend: **Secret = YES** means the value must live in Render secrets
 | `R2_BUCKET` | R2 bucket name | Yes (with `s3`) | `librepeople-docs` (placeholder) | No |
 | `R2_ACCESS_KEY_ID` | R2 API token key id | Yes (with `s3`) | none — `sync: false` | YES |
 | `R2_SECRET_ACCESS_KEY` | R2 API token secret | Yes (with `s3`) | none — `sync: false` | YES |
-| `LOCAL_STORAGE_DIR` | Ephemeral local dir; unused when `STORAGE_BACKEND=s3` | No | `/tmp/librepeople-storage` | No |
+| `LOCAL_STORAGE_DIR` | Local storage dir. Wave7 durability rule: the default `/tmp/...` is ephemeral and must NEVER be claimed as durable; a durable local deployment points this at a persistent volume, otherwise use `oci`/`s3`. Unused when `STORAGE_BACKEND=s3` | No | `/tmp/librepeople-storage` | No |
 | `LOG_LEVEL` | `DEBUG/INFO/WARNING/ERROR/CRITICAL` | No | `INFO` | No |
 | `TRUSTED_PROXY_CIDRS` | CIDRs whose `X-Forwarded-*` headers are believed; empty = trust none | No | `` (empty) | No |
 | `CONTENT_SECURITY_POLICY` | Overrides the conservative default CSP | No | `` (built-in default applies) | No |
@@ -63,6 +63,7 @@ Legend: **Secret = YES** means the value must live in Render secrets
 | `BACKUP_SCHEDULE` | Backup cadence description for `/admin/status` | No | `manual` | No |
 | `BACKUP_LAST_SUCCESS_AT` | Last known-good backup timestamp (operator-maintained) | No | `` | No |
 | `BACKUP_MAX_AGE_HOURS` | Staleness threshold for warnings | No | `24` | No |
+| `BACKUP_LAST_DRILL_AT` / `BACKUP_LAST_DRILL_TARGET` / `BACKUP_LAST_DRILL_RESULT` | Last proven restore-into-empty-DB drill: UTC time, disposable target, result. Surfaced as `backup.last_drill` on `/admin/status`; unset = `null`, never invented. Procedure: `docs/runbooks/logical-backup-drill.md` | No | `` | No |
 | `DEFAULT_CURRENCY` | ISO 4217 fallback for legacy pay rows | No | `INR` | No |
 | `PROJECT_NAME` / `VERSION` / `API_V1_STR` | Service identity (`LibrePeople`, `1.0.0`, `/api/v1`) | No | built-in | No |
 | `RULE_PACK_DIR` | Rule-pack directory inside the image | No | `/app/rule_packs` | No |

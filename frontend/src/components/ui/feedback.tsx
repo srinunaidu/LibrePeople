@@ -13,7 +13,7 @@ export interface EmptyStateProps {
 
 export function EmptyState({ icon, title, description, action, className }: EmptyStateProps) {
   return (
-    <div className={cn("mk-card p-8 text-center mk-reveal", className)}>
+    <div className={cn("card p-8 text-center", className)}>
       {icon && <span className="icon-tile icon-tile-slate mx-auto mb-4">{icon}</span>}
       <p className="mk-h2 text-fg mb-2">{title}</p>
       {description && <p className="max-w-sm mx-auto text-fg-muted">{description}</p>}
@@ -69,7 +69,7 @@ export function Alert({ tone = "info", title, children, action, className, role 
   return (
     <div
       role={role ?? (tone === "error" ? "alert" : "status")}
-      className={cn("mk-card p-4 mk-reveal", alertToneClasses[tone], className)}
+      className={cn("card p-4", alertToneClasses[tone], className)}
     >
       <div className="flex items-start gap-3">
         {icons[tone]}
@@ -100,7 +100,7 @@ export function Meter({ percent, label, tone = "brand", className }: MeterProps)
   }
 
   return (
-    <div className={cn("mk-card p-4 mk-reveal", className)}>
+    <div className={cn("card p-4", className)}>
       <div
         className="h-2 w-full rounded-full bg-surface-inset overflow-hidden"
         role="progressbar"

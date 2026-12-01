@@ -28,6 +28,11 @@ class OnboardingTaskUpdate(BaseModel):
 
 class OnboardingTaskOut(OnboardingTaskBase):
     id: int
+    # Concrete completion (wave7): boolean default false; actor + timestamp
+    # are recorded when the task crosses into Completed.
+    is_completed: bool = False
+    completed_by: Optional[str] = None
+    completed_at: Optional[datetime] = None
     created_at: Optional[datetime] = None
 
     class Config:

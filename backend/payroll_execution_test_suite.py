@@ -12,7 +12,8 @@ Covers AC-01 through AC-09 of the payroll execution contract:
 * AC-04 Proration: mid-period employment history changes prorate base salary
   by days worked; the basis is traceable in inputs_json.
 * AC-05 Explicit currency: ISO 4217 currency on pay run and payslip.
-* AC-06 Bank-ready payment file: NACHA-equivalent export from approved runs.
+* AC-06 Bank-ready payment file: NACHA-equivalent export from finalized runs
+*   (wave-6 G5: the bank file is a payment — Approved is refused with 422).
 * AC-07 Segregation of duties: same user cannot create AND approve (403).
 * AC-08 Rule pack verification: process refuses without verified pack (422).
 * AC-09 Structured error envelopes on all payroll endpoints.
@@ -490,14 +491,23 @@ try:
               f"inputs={inputs}")
 
     # ------------------------------------------------------------------
-    # AC-06: bank-ready payment file from approved run
+    # AC-06: bank-ready payment file from finalized run (wave-6 G5: the bank
+    # file is a payment, so it is Finalized-only; Approved is refused).
     # ------------------------------------------------------------------
     print()
     print("-" * 68)
-    print("AC-06: bank-ready payment file from approved run")
+    print("AC-06: bank-ready payment file from finalized run")
     print("-" * 68)
 
-    # Use run_id4 (EUR) which is Approved but not Finalized.
+    # Use run_id4 (EUR) which is Approved: payment before finalize is 422.
+    r = client.post(f"/api/v1/payroll/runs/{run_id4}/payment-file", headers=HR)
+    assert_envelope(r, "invalid_state_transition", 422)
+    check("payment file refused on Approved (not finalized) run", r.status_code == 422,
+          f"got {r.status_code}: {r.text[:200]}")
+    # Finalize, then the bank file downloads.
+    r = client.post(f"/api/v1/payroll/runs/{run_id4}/finalize", headers=HR)
+    check("off-cycle run finalizes", r.status_code == 200,
+          f"got {r.status_code}: {r.text[:160]}")
     r = client.post(f"/api/v1/payroll/runs/{run_id4}/payment-file", headers=HR)
     check("payment file generated", r.status_code == 200,
           f"got {r.status_code}: {r.text[:200]}")
@@ -521,10 +531,10 @@ try:
           "TOTAL_NET=" in content,
           f"content={content[:200]}")
 
-    # Payment file on non-approved run: 422 invalid_state_transition.
+    # Payment file on non-finalized run: 422 invalid_state_transition.
     r = client.post(f"/api/v1/payroll/runs/{run_id5}/payment-file", headers=HR)
     assert_envelope(r, "invalid_state_transition", 422)
-    check("payment file refused on non-approved run", r.status_code == 422,
+    check("payment file refused on non-finalized run", r.status_code == 422,
           f"got {r.status_code}")
 
     # ------------------------------------------------------------------

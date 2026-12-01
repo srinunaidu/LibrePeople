@@ -144,7 +144,15 @@ class Settings(BaseSettings):
     RETENTION_RUN_INTERVAL_HOURS: float = 24.0
 
     # Object Storage (Oracle Cloud) — for documents & offer letters
-    STORAGE_BACKEND: str = "local"  # "local" or "oci"
+    #
+    # Wave7 durability rule (criterion 5): ONE durable adapter is selected
+    # by STORAGE_BACKEND (local persistent dir or oci/s3 object storage).
+    # The local default below is the process's ephemeral /tmp: it does NOT
+    # survive a redeploy and must never be claimed as durable. A durable
+    # local deployment sets LOCAL_STORAGE_DIR to a persistent volume
+    # (e.g. /var/lib/librepeople/storage, see docs/runbooks/local-deploy.md
+    # and .env.example); otherwise use oci or s3 (R2).
+    STORAGE_BACKEND: str = "local"  # "local" or "oci" ("s3" selects R2/S3)
     LOCAL_STORAGE_DIR: str = "/tmp/karmathy-storage"
     OCI_NAMESPACE: str | None = None
     OCI_BUCKET_NAME: str | None = None
@@ -182,6 +190,15 @@ class Settings(BaseSettings):
     BACKUP_SCHEDULE: str = "manual"
     BACKUP_LAST_SUCCESS_AT: str | None = None
     BACKUP_MAX_AGE_HOURS: int = 24
+    # Last proven restore drill (wave7, criterion 8): the operator records
+    # the most recent successful restore-into-empty-DB drill — when it ran
+    # (UTC ISO-8601), what disposable target it restored into, and the
+    # result — and GET /admin/status surfaces it as backup.last_drill.
+    # Unset means no drill has been recorded (reported as null, never
+    # invented). Procedure: docs/runbooks/logical-backup-drill.md.
+    BACKUP_LAST_DRILL_AT: str | None = None
+    BACKUP_LAST_DRILL_TARGET: str | None = None
+    BACKUP_LAST_DRILL_RESULT: str | None = None
 
     # Update / version management (self-hosted, consent-gated, manual).
     #

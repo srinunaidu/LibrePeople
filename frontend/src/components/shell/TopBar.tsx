@@ -7,6 +7,37 @@ import { IconLogout, IconMenu, IconSearch } from "@/components/icons"
 import { cn } from "@/lib/utils"
 import { showSuccess, StatusPill } from "@/components/ui"
 
+/**
+ * Display name for the TopBar identity badge/menu.
+ *
+ * The User type carries only username/email/role and this module performs
+ * no employee-record fetch, so there is no employee-record match here.
+ * The name is derived from the email local-part prettified
+ * ("john.doe@acme.test" → "John Doe"), falling back to "Team member"
+ * when no usable local-part exists.
+ * Never the raw username, never a "User" fallback string.
+ */
+export function displayNameForUser(
+  user: { username: string; email: string } | null | undefined,
+): string {
+  const email = user?.email?.trim() ?? ""
+  const local = email.split("@")[0]?.trim() ?? ""
+  if (!local) return "Team member"
+  const pretty = local
+    .split(/[._-]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(" ")
+  return pretty || "Team member"
+}
+
+function initialsForName(displayName: string): string {
+  const parts = displayName.split(/\s+/).filter(Boolean)
+  if (parts.length === 0) return "T"
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase()
+  return (parts[0].charAt(0) + parts[1].charAt(0)).toUpperCase()
+}
+
 export interface TopBarBreadcrumbItem {
   label: string
   href?: string
@@ -49,7 +80,8 @@ export function TopBar({
     }
   }, [])
 
-  const initials = (user?.username || "U").slice(0, 2).toUpperCase()
+  const displayName = displayNameForUser(user)
+  const initials = initialsForName(displayName)
   const role = user?.role || "—"
   const title = breadcrumbItems[breadcrumbItems.length - 1]?.label ?? "Home"
   const { isImpersonating, originalUser, exitImpersonation } = useAuth()
@@ -158,7 +190,7 @@ export function TopBar({
               {initials}
             </span>
             <span className="hidden md:block text-xs font-medium text-fg max-w-[110px] truncate">
-              {user?.username || "User"}
+              {displayName}
             </span>
             <span className="hidden sm:inline-flex"><StatusPill status={role} className="!px-1.5 !text-[10px]" /></span>
           </button>
@@ -169,7 +201,7 @@ export function TopBar({
               className="absolute right-0 mt-2 w-56 origin-top-right rounded-lg border border-[color:var(--border)] bg-[color:var(--surface-elevated)] p-1.5 shadow-lg"
             >
               <div className="px-3 py-2 border-b border-[color:var(--border)] mb-1">
-                <p className="text-xs font-semibold text-fg truncate">{user?.username || "User"}</p>
+                <p className="text-xs font-semibold text-fg truncate">{displayName}</p>
                 <p className="text-xs text-fg-muted">{role}</p>
               </div>
               <button
@@ -177,12 +209,12 @@ export function TopBar({
                 role="menuitem"
                 onClick={() => {
                   setMenuOpen(false)
-                  navigate(tenantNav.to("/design"))
+                  navigate(tenantNav.to("/ess"))
                 }}
                 className="w-full text-left px-3 py-2 text-xs rounded-md text-fg hover:bg-surface-hover flex items-center gap-2"
               >
                 <IconSearch className="w-3.5 h-3.5 text-fg-muted" />
-                Design System
+                My profile
               </button>
               <button
                 type="button"

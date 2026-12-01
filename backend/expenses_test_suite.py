@@ -182,8 +182,30 @@ r = client.post(
     headers=H_ADMIN,
     json={"code": "EXP-TRV", "name": "Travel", "description": "Outstation travel"},
 )
+check(
+    "a travel category is refused (no travel/corporate, wave-6 criterion 8)",
+    r.status_code == 422 and r.json().get("error", {}).get("code") == "expense_category_not_allowed",
+    f"got {r.status_code}: {r.text[:200]}",
+)
+
+r = client.post(
+    "/api/v1/expenses/categories",
+    headers=H_ADMIN,
+    json={"code": "EXP-CORP", "name": "Corporate", "description": "Corporate card"},
+)
+check(
+    "a corporate category is refused (no travel/corporate, wave-6 criterion 8)",
+    r.status_code == 422 and r.json().get("error", {}).get("code") == "expense_category_not_allowed",
+    f"got {r.status_code}: {r.text[:200]}",
+)
+
+r = client.post(
+    "/api/v1/expenses/categories",
+    headers=H_ADMIN,
+    json={"code": "EXP-MLS", "name": "Meals", "description": "Working meals"},
+)
 check("finance creates a category with its code", r.status_code == 201, f"got {r.status_code}: {r.text[:200]}")
-check("the category reads back by code", r.json().get("code") == "EXP-TRV", str(r.json())[:200])
+check("the category reads back by code", r.json().get("code") == "EXP-MLS", str(r.json())[:200])
 CAT_ID = r.json().get("id")
 
 r = client.post(
@@ -199,7 +221,7 @@ AUTO_CAT_ID = r.json().get("id") if r.status_code == 201 else None
 r = client.post(
     "/api/v1/expenses/categories",
     headers=H_ADMIN,
-    json={"code": "exp-trv", "name": "Travel Duplicate"},
+    json={"code": "exp-mls", "name": "Meals Duplicate"},
 )
 check("a duplicate code is refused case-insensitively", r.status_code == 409, f"got {r.status_code}: {r.text[:200]}")
 check(
@@ -216,7 +238,7 @@ check(
 )
 
 r = client.get(f"/api/v1/expenses/categories/{CAT_ID}", headers=H_ADMIN)
-check("read returns the category", r.status_code == 200 and r.json()["name"] == "Travel", f"got {r.status_code}")
+check("read returns the category", r.status_code == 200 and r.json()["name"] == "Meals", f"got {r.status_code}")
 
 r = client.get("/api/v1/expenses/categories/999999", headers=H_ADMIN)
 check("an unknown category reads as 404", r.status_code == 404, f"got {r.status_code}")
@@ -224,7 +246,16 @@ check("an unknown category reads as 404", r.status_code == 404, f"got {r.status_
 r = client.patch(
     f"/api/v1/expenses/categories/{CAT_ID}", headers=H_ADMIN, json={"name": "Travel & Stay"}
 )
-check("patch renames the category", r.status_code == 200 and r.json()["name"] == "Travel & Stay", f"got {r.status_code}: {r.text[:200]}")
+check(
+    "renaming a category onto travel is refused (no travel/corporate, wave-6 criterion 8)",
+    r.status_code == 422 and r.json().get("error", {}).get("code") == "expense_category_not_allowed",
+    f"got {r.status_code}: {r.text[:200]}",
+)
+
+r = client.patch(
+    f"/api/v1/expenses/categories/{CAT_ID}", headers=H_ADMIN, json={"name": "Meals & Stay"}
+)
+check("patch renames the category", r.status_code == 200 and r.json()["name"] == "Meals & Stay", f"got {r.status_code}: {r.text[:200]}")
 
 r = client.patch(
     f"/api/v1/expenses/categories/{CAT_ID}", headers=H_ADMIN, json={"name": None}
@@ -237,6 +268,29 @@ for method, url, payload in [
 ]:
     r = client.request(method, url, headers=H_ASSOC, json=payload)
     check(f"an Associate cannot write categories ({method})", r.status_code == 403, f"got {r.status_code}")
+
+# A travel category that predates the gate (inserted directly, bypassing
+# the API) still cannot take claims: the claim endpoints re-check.
+from app.models.expenses import ExpenseCategory as _ExpenseCategory
+
+_legacy_db = SessionLocal()
+_legacy_travel = _ExpenseCategory(code="EXP-LEGACY-TRV", name="Legacy Travel")
+_legacy_db.add(_legacy_travel)
+_legacy_db.commit()
+_legacy_db.refresh(_legacy_travel)
+LEGACY_TRV = _legacy_travel.id
+_legacy_db.close()
+
+r = client.post(
+    "/api/v1/expenses/claims",
+    headers=H_ASSOC,
+    json={"employee_id": EMP_A_ID, "category_id": LEGACY_TRV, "expense_date": "2026-10-02", "amount": 100.00},
+)
+check(
+    "a claim filed under a travel category is refused",
+    r.status_code == 422 and r.json().get("error", {}).get("code") == "expense_category_not_allowed",
+    f"got {r.status_code}: {r.text[:200]}",
+)
 
 # ===========================================================================
 print("\n[CLAIM-1] The full lifecycle: draft to paid")
@@ -277,6 +331,15 @@ r = client.patch(
     f"/api/v1/expenses/claims/{CLAIM_ID}", headers=H_ASSOC, json={"amount": 1300.00}
 )
 check("a draft edit moves the amount", r.status_code == 200 and r.json().get("amount") == 1300.00, f"got {r.status_code}: {r.text[:200]}")
+
+r = client.patch(
+    f"/api/v1/expenses/claims/{CLAIM_ID}", headers=H_ASSOC, json={"category_id": LEGACY_TRV}
+)
+check(
+    "re-pointing a draft at a travel category is refused",
+    r.status_code == 422 and r.json().get("error", {}).get("code") == "expense_category_not_allowed",
+    f"got {r.status_code}: {r.text[:200]}",
+)
 
 r = client.post(f"/api/v1/expenses/claims/{CLAIM_ID}/submit", headers=H_ASSOC)
 check("the claimant submits the draft", r.status_code == 200 and r.json().get("status") == "SUBMITTED", f"got {r.status_code}: {r.text[:200]}")
@@ -500,7 +563,7 @@ print("\n[TENANT-1] Tenant scope")
 # ===========================================================================
 
 r = client.post(
-    "/api/v1/expenses/categories", headers=HA, json={"code": "EXP-TA", "name": "Tenant A Travel"}
+    "/api/v1/expenses/categories", headers=HA, json={"code": "EXP-TA", "name": "Tenant A Meals"}
 )
 check("tenant A creates its category", r.status_code == 201, r.text[:200])
 TA_CAT = r.json().get("id") if r.status_code == 201 else None
@@ -539,7 +602,7 @@ check(
 # applied — the same 422 the create endpoint answers for a foreign
 # category, with no tenant signal beyond the reference name.
 r = client.post(
-    "/api/v1/expenses/categories", headers=HB, json={"code": "EXP-TB", "name": "Tenant B Travel"}
+    "/api/v1/expenses/categories", headers=HB, json={"code": "EXP-TB", "name": "Tenant B Meals"}
 )
 check("tenant B creates its category", r.status_code == 201, r.text[:200])
 TB_CAT = r.json().get("id") if r.status_code == 201 else None

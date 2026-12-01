@@ -191,7 +191,7 @@ export function Layout({ children }: { children: ReactNode }) {
               })}
               {drawerAdminGroups.map((group) => (
                 <div key={group.name}>
-                  <p className="px-3 pt-3 pb-1 text-[10px] font-semibold uppercase tracking-widest text-fg-muted">
+                  <p className="px-3 pt-3 pb-1 text-xs font-semibold uppercase tracking-widest text-fg-muted">
                     {group.name}
                   </p>
                   {group.items.map((item) => (

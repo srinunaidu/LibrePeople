@@ -4,6 +4,7 @@ import { useTenantNav } from "@/lib/tenantPath"
 import { Layout } from "@/components/Layout"
 import {
   Alert,
+  Button,
   EmptyState,
   LoadingRegion,
   PageHeader,
@@ -37,10 +38,12 @@ export default function HRHome() {
   const [headcount, setHeadcount] = useState<any>(null)
   const [violations, setViolations] = useState<any[]>([])
   const [audit, setAudit] = useState<any[]>([])
+  const [reloadKey, setReloadKey] = useState(0)
 
   useEffect(() => {
     let cancelled = false
     async function load() {
+      setLoading(true)
       try {
         const [c, r, t, h, v, a] = await Promise.all([
           api.get("/core-hr/cases").catch(() => ({ data: [] })),
@@ -58,14 +61,14 @@ export default function HRHome() {
         setViolations(v.data || [])
         setAudit(a.data || [])
       } catch {
-        if (!cancelled) setError("We couldn't load the HR command center.")
+        if (!cancelled) setError("Couldn't load the HR command center. Please try again.")
       } finally {
         if (!cancelled) setLoading(false)
       }
     }
     load()
     return () => { cancelled = true }
-  }, [])
+  }, [reloadKey])
 
   const openCases = cases.filter((c) => c.status === "Open" || c.status === "In Progress").length
   const openReqs = requisitions.filter((r) => r.status === "Open").length
@@ -103,7 +106,19 @@ export default function HRHome() {
         description="Action inbox, headcount snapshot, and recent hires and exits."
       />
 
-      {error && <Alert tone="error">{error}</Alert>}
+      {error && (
+        <Alert
+          tone="error"
+          title="Couldn't load the HR command center"
+          action={
+            <Button size="sm" variant="secondary" onClick={() => { setError(""); setReloadKey((k) => k + 1) }}>
+              Retry
+            </Button>
+          }
+        >
+          {error}
+        </Alert>
+      )}
 
       {needs.length > 0 && <NeedsAction title="Needs your action" items={needs} />}
 

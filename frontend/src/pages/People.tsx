@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react"
-import { useLocation, useNavigate } from "react-router-dom"
+import { useLocation, useNavigate, useSearchParams } from "react-router-dom"
 import { Layout } from "@/components/Layout"
 import {Alert,
   Button,
@@ -20,7 +20,7 @@ import {Alert,
 import { Field } from "@/components/ui/layout"
 import { useAuth } from "@/context/AuthContext"
 import api, { errorMessage } from "@/lib/api"
-import { fetchEmployeePage } from "@/lib/employees"
+import { fetchEmployeePage, searchEmployees } from "@/lib/employees"
 import type { Department, Employee, EmployeeHistoryEntry, Job } from "@/types"
 
 interface Location {
@@ -425,6 +425,185 @@ function RowActions({
 }
 
 /**
+ * Searchable manager picker (FN-18).
+ *
+ * A manager is chosen by typing a name, number or email and picking one of
+ * the server's matches — never by scrolling a static dropdown of every
+ * employee the screen happened to load, and never by pasting an id or an
+ * email as free text. Every keystroke (debounced) becomes a `search` against
+ * `GET /employees`, so the options are the rows the server already scoped to
+ * this caller; the option binds the employee's numeric `id` and nothing else.
+ * The import's manager-column resolution follows the same rule server-side.
+ */
+export function ManagerPicker({
+  id,
+  value,
+  onChange,
+  excludeId,
+  known,
+  disabled,
+}: {
+  id: string
+  /** The bound manager, as an employee id string; `""` means no manager. */
+  value: string
+  onChange: (next: string) => void
+  /** An employee that must never be offered (the record being edited). */
+  excludeId?: number | null
+  /** Loaded directory rows, used for labels only — never for options. */
+  known: Map<number, Employee>
+  disabled?: boolean
+}) {
+  const [text, setText] = useState("")
+  const [options, setOptions] = useState<Employee[]>([])
+  const [open, setOpen] = useState(false)
+  const [searching, setSearching] = useState(false)
+  const [searchError, setSearchError] = useState<string | null>(null)
+  const [label, setLabel] = useState<string | null>(null)
+
+  // Resolve the bound id to a label. Loaded rows answer first; otherwise one
+  // id-bound read (HR/SuperAdmin may view every record) — never a full load.
+  useEffect(() => {
+    if (!value) {
+      setLabel(null)
+      return
+    }
+    const numeric = Number(value)
+    const hit = known.get(numeric)
+    if (hit) {
+      setLabel(`${hit.first_name} ${hit.last_name} (${hit.employee_id})`)
+      return
+    }
+    let cancelled = false
+    setLabel(null)
+    api
+      .get<Employee>(`/employees/${numeric}`)
+      .then(
+        (res) =>
+          !cancelled &&
+          setLabel(
+            `${res.data.first_name} ${res.data.last_name} (${res.data.employee_id})`,
+          ),
+        () => !cancelled && setLabel(`Employee #${numeric}`),
+      )
+    return () => {
+      cancelled = true
+    }
+  }, [value, known])
+
+  // Debounced server search while the list is open. An empty query browses
+  // the first page the caller may see; a query filters it server-side.
+  useEffect(() => {
+    if (!open) return
+    setSearching(true)
+    setSearchError(null)
+    const timer = setTimeout(() => {
+      searchEmployees({ search: text, page_size: 20 }).then(
+        (rows) => {
+          setOptions(
+            excludeId != null
+              ? rows.filter((row) => row.id !== excludeId)
+              : rows,
+          )
+          setSearching(false)
+        },
+        (err) => {
+          setSearchError(
+            errorMessage(err, "The people search could not be read."),
+          )
+          setSearching(false)
+        },
+      )
+    }, 250)
+    return () => clearTimeout(timer)
+  }, [text, open, excludeId])
+
+  const choose = (row: Employee) => {
+    onChange(String(row.id))
+    setText("")
+    setOpen(false)
+  }
+
+  return (
+    <div className="relative">
+      <div className="flex gap-2">
+        <Input
+          id={id}
+          value={open ? text : label ?? ""}
+          placeholder={value ? "Search to change manager…" : "Type a name, number or email…"}
+          disabled={disabled}
+          autoComplete="off"
+          role="combobox"
+          aria-expanded={open}
+          aria-controls={`${id}-options`}
+          onFocus={() => {
+            setText("")
+            setOpen(true)
+          }}
+          onChange={(event) => {
+            setText(event.target.value)
+            setOpen(true)
+          }}
+          // The option handles mousedown, so blur fires after the choice.
+          onBlur={() => setTimeout(() => setOpen(false), 150)}
+        />
+        {value && (
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            disabled={disabled}
+            onClick={() => {
+              onChange("")
+              setText("")
+            }}
+            aria-label="Clear manager"
+          >
+            Clear
+          </Button>
+        )}
+      </div>
+      {open && (
+        <ul
+          id={`${id}-options`}
+          role="listbox"
+          aria-label="Matching employees"
+          className="absolute z-10 mt-1 max-h-56 w-full overflow-y-auto rounded-md border border-border bg-surface-raised shadow-lg"
+        >
+          {searching && (
+            <li className="px-3 py-2 text-sm text-fg-muted">Searching…</li>
+          )}
+          {!searching && searchError && (
+            <li className="px-3 py-2 text-sm text-error-text">{searchError}</li>
+          )}
+          {!searching && !searchError && options.length === 0 && (
+            <li className="px-3 py-2 text-sm text-fg-muted">
+              No matching employees.
+            </li>
+          )}
+          {!searching &&
+            !searchError &&
+            options.map((row) => (
+              <li key={row.id} role="option" aria-selected={String(row.id) === value}>
+                <button
+                  type="button"
+                  className="block w-full px-3 py-2 text-left text-sm text-fg hover:bg-brand-50"
+                  onMouseDown={(event) => {
+                    event.preventDefault()
+                    choose(row)
+                  }}
+                >
+                  {row.first_name} {row.last_name}{" "}
+                  <span className="text-fg-muted">({row.employee_id})</span>
+                </button>
+              </li>
+            ))}
+        </ul>
+      )}
+    </div>
+  )
+}
+
+/**
  * People area.
  *
  * Tabs cover the employee directory and the five records that describe the
@@ -463,7 +642,17 @@ export default function People() {
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
 
-  const [query, setQuery] = useState("")
+  const [searchParams] = useSearchParams()
+  // The command palette navigates here with ?search=<employee number> so the
+  // selected person is front and centre; manual typing then takes over.
+  // Sync when the URL search param changes (e.g. in-place palette
+  // navigation /people?search=A -> /people?search=B); other filters
+  // (status/department) are untouched.
+  const [query, setQuery] = useState(() => searchParams.get("search") ?? "")
+  useEffect(() => {
+    const next = searchParams.get("search") ?? ""
+    setQuery((current) => (current === next ? current : next))
+  }, [searchParams])
   const [statusFilter, setStatusFilter] = useState("")
   const [departmentFilter, setDepartmentFilter] = useState("")
 
@@ -502,6 +691,11 @@ export default function People() {
   const [statusSaving, setStatusSaving] = useState(false)
   const [statusError, setStatusError] = useState<string | null>(null)
   const [statusNotice, setStatusNotice] = useState<string | null>(null)
+  // Deactivation is a status-transition, not a delete: the record moves to
+  // `Terminated` (the lifecycle's deactivated state) with a history row, and
+  // stays readable. The button arms first and executes on the second click.
+  const [deactivating, setDeactivating] = useState(false)
+  const [confirmDeactivate, setConfirmDeactivate] = useState(false)
   // The directory is read in pages and the server applies the filters, so a
   // search reaches employees the screen has not loaded. `meta.total` is the
   // number this caller may see; the screen says how many it has read and
@@ -665,6 +859,7 @@ export default function People() {
 
   const openEmployee = useCallback(async (employee: Employee | null) => {
     setSelected(employee)
+    setConfirmDeactivate(false)
     setDocuments([])
     setDocsError(null)
     setDocForm({ document_type: "Contract", file_name: "", storage_url: "", expiry_date: "" })
@@ -793,6 +988,42 @@ export default function People() {
       setStatusError(errorMessage(err, "The employment change was refused."))
     } finally {
       setStatusSaving(false)
+    }
+  }
+
+  /**
+   * Deactivate this employee: a status-transition to `Terminated`, never a
+   * delete. The server enforces the lifecycle move and appends the history
+   * row; the panel then shows the new status and the history below. A record
+   * that is already `Terminated` offers no second deactivation.
+   */
+  async function deactivateEmployee() {
+    if (!selected || deactivating || selected.status === "Terminated") return
+    setDeactivating(true)
+    setStatusError(null)
+    setStatusNotice(null)
+    try {
+      const response = await api.patch<Employee>(`/employees/${selected.id}`, {
+        status: "Terminated",
+        effective_from: todayISO(),
+        reason: "Deactivated via People directory",
+      })
+      const updated = response.data
+      setSelected(updated)
+      setEmployees((current) =>
+        current.map((employee) => (employee.id === updated.id ? updated : employee)),
+      )
+      setEmploymentForm((current) => ({ ...current, status: updated.status }))
+      setStatusNotice("Employee deactivated. The change is in the history below.")
+      setConfirmDeactivate(false)
+      const rows = await api.get<EmployeeHistoryEntry[]>(
+        `/employees/${updated.id}/history`,
+      )
+      setHistoryRows(rows.data)
+    } catch (err) {
+      setStatusError(errorMessage(err, "The deactivation was refused."))
+    } finally {
+      setDeactivating(false)
     }
   }
 
@@ -1332,18 +1563,12 @@ export default function People() {
                   </Select>
                 </Field>
                 <Field htmlFor="new-manager" label="Manager">
-                  <Select
+                  <ManagerPicker
                     id="new-manager"
                     value={form.manager_id}
-                    onChange={(e) => setForm({ ...form, manager_id: e.target.value })}
-                  >
-                    <option value="">No manager</option>
-                    {employees.map((e) => (
-                      <option key={e.id} value={e.id}>
-                        {e.first_name} {e.last_name} ({e.employee_id})
-                      </option>
-                    ))}
-                  </Select>
+                    onChange={(next) => setForm({ ...form, manager_id: next })}
+                    known={employeeById}
+                  />
                 </Field>
                 <Field htmlFor="new-status" label="Status" required>
                   <Select
@@ -1846,25 +2071,18 @@ export default function People() {
                       </Select>
                     </Field>
                     <Field htmlFor="employment-manager" label="Manager">
-                      <Select
+                      <ManagerPicker
                         id="employment-manager"
                         value={employmentForm.manager_id}
-                        onChange={(event) =>
+                        onChange={(next) =>
                           setEmploymentForm((current) => ({
                             ...current,
-                            manager_id: event.target.value,
+                            manager_id: next,
                           }))
                         }
-                      >
-                        <option value="">No manager</option>
-                        {employees
-                          .filter((employee) => employee.id !== selected.id)
-                          .map((employee) => (
-                            <option key={employee.id} value={employee.id}>
-                              {employee.first_name} {employee.last_name} ({employee.employee_id})
-                            </option>
-                          ))}
-                      </Select>
+                        excludeId={selected.id}
+                        known={employeeById}
+                      />
                     </Field>
                     <Field htmlFor="employment-salary" label="Salary">
                       <Input
@@ -1910,10 +2128,38 @@ export default function People() {
                         />
                       </Field>
                     </div>
-                    <div className="sm:col-span-2">
+                    <div className="sm:col-span-2 flex flex-wrap gap-2">
                       <Button type="submit" loading={statusSaving}>
                         Record the change
                       </Button>
+                      {selected.status !== "Terminated" &&
+                        (confirmDeactivate ? (
+                          <>
+                            <Button
+                              type="button"
+                              variant="danger"
+                              loading={deactivating}
+                              onClick={deactivateEmployee}
+                            >
+                              Confirm deactivate
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="secondary"
+                              onClick={() => setConfirmDeactivate(false)}
+                            >
+                              Cancel
+                            </Button>
+                          </>
+                        ) : (
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            onClick={() => setConfirmDeactivate(true)}
+                          >
+                            Deactivate
+                          </Button>
+                        ))}
                     </div>
                   </form>
                   {statusNotice && (

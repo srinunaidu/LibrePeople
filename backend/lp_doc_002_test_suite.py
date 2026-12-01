@@ -32,6 +32,8 @@ DB_PATH = os.path.join(tempfile.mkdtemp(prefix="lp_doc_002_"), "doc002_test.db")
 STORAGE_DIR = os.path.join(tempfile.mkdtemp(prefix="lp_doc_002_storage_"), "storage")
 os.environ["DATABASE_URL"] = f"sqlite:///{DB_PATH}"
 os.environ["SECRET_KEY"] = "local-test-secret-key-not-for-production-0123456789"
+os.environ["FIELD_ENCRYPTION_KEYS"] = "lp-test-key:local-test-field-encryption-secret-0123456789"
+os.environ["FIELD_ENCRYPTION_ACTIVE_KEY_ID"] = "lp-test-key"
 os.environ["MIGRATE_ON_STARTUP"] = "false"
 os.environ["BACKEND_CORS_ORIGINS"] = ""
 os.environ["ALLOW_SELF_REGISTRATION"] = "false"
@@ -43,7 +45,8 @@ from sqlalchemy import create_engine, inspect  # noqa: E402
 
 from app.main import app  # noqa: E402
 from app.core.database import Base, engine, SessionLocal  # noqa: E402
-from app.core.security import get_password_hash  # noqa: E402
+from app.core.mfa import generate_totp_secret  # noqa: E402
+from app.core.security import encrypt_secret, get_password_hash  # noqa: E402
 from app.models.core_hr import (  # noqa: E402
     DocumentAccessLog,
     DocumentAck,
@@ -60,7 +63,37 @@ from app.retention.documents import (  # noqa: E402
 )
 from app.storage import get_storage  # noqa: E402
 
+# The contract's single pytest command collects every suite file into ONE
+# process, but each suite authors its own process (own temp DATABASE_URL).
+# Rebind the engine + session factory to this suite's URL so suites stay
+# isolated under the shared process. Production code is untouched.
+import app.api.deps as _iso_deps  # noqa: E402
+import app.core.database as _iso_db  # noqa: E402
+from sqlalchemy import create_engine as _iso_mkengine  # noqa: E402
+from sqlalchemy.orm import sessionmaker as _iso_mksessions  # noqa: E402
+from sqlalchemy.pool import NullPool as _iso_NullPool  # noqa: E402
+
+_iso_fresh = _iso_mkengine(
+    os.environ["DATABASE_URL"],
+    poolclass=_iso_NullPool,
+    connect_args={"check_same_thread": False},
+)
+_iso_db.engine = _iso_fresh
+_iso_db.SessionLocal = _iso_mksessions(autocommit=False, autoflush=False, bind=_iso_fresh)
+_iso_deps.SessionLocal = _iso_db.SessionLocal
+engine = _iso_fresh
+SessionLocal = _iso_db.SessionLocal
+
 Base.metadata.create_all(bind=engine)
+
+#: Fixture TOTP secrets: doc_admin and doc_hr are MFA-enrolled privileged
+#: accounts, so their logins answer 202 mfa_required and _headers()
+#: finishes the challenge with the authenticator code. doc_outsider is a
+#: plain Associate (no enrolment, direct session token).
+_DOC_SECRETS = {
+    "doc_admin": generate_totp_secret(),
+    "doc_hr": generate_totp_secret(),
+}
 
 db = SessionLocal()
 db.add(
@@ -71,6 +104,7 @@ db.add(
         role="SuperAdmin",
         is_active=True,
         mfa_enabled=True,
+        mfa_secret_hash=encrypt_secret(_DOC_SECRETS["doc_admin"]),
     )
 )
 db.add(
@@ -81,6 +115,7 @@ db.add(
         role="HR",
         is_active=True,
         mfa_enabled=True,
+        mfa_secret_hash=encrypt_secret(_DOC_SECRETS["doc_hr"]),
     )
 )
 dept = Department(name="Engineering", code="ENG")
@@ -146,9 +181,21 @@ def check(name, fn):
 
 
 def _headers(username, password):
+    import pyotp as _doc_pyotp
+
     r = client.post(
         "/api/v1/auth/login", json={"username": username, "password": password}
     )
+    assert r.status_code in (200, 202), r.text
+    if r.status_code == 202 and r.json().get("mfa_required"):
+        assert r.json().get("access_token") is None
+        r = client.post(
+            "/api/v1/auth/mfa/challenge",
+            json={
+                "mfa_token": r.json()["mfa_token"],
+                "totp_code": _doc_pyotp.TOTP(_DOC_SECRETS[username]).now(),
+            },
+        )
     assert r.status_code == 200, r.text
     return {"Authorization": f"Bearer {r.json()['access_token']}"}
 
@@ -462,6 +509,48 @@ def test_static_files_mount_stays_gone():
     )
 
 
+def test_cross_user_download_is_403_without_logging():
+    """Wave7 criterion 6: a non-visible authenticated account gets 403.
+
+    The outsider is a real Associate linked to another employee: they may
+    not read EMP001's document. The refusal is 403 (not 404, not bytes)
+    and writes no access-log row.
+    """
+    doc, url = _make_doc(key="docs/cross-user.pdf")
+    s = SessionLocal()
+    try:
+        logs_before = (
+            s.query(DocumentAccessLog)
+            .filter(DocumentAccessLog.document_id == doc["id"])
+            .count()
+        )
+    finally:
+        s.close()
+    r = client.get(url, headers=OUTSIDER_H)
+    assert r.status_code == 403, (r.status_code, r.text[:200])
+    s = SessionLocal()
+    try:
+        logs_after = (
+            s.query(DocumentAccessLog)
+            .filter(DocumentAccessLog.document_id == doc["id"])
+            .count()
+        )
+    finally:
+        s.close()
+    assert logs_after == logs_before, (logs_before, logs_after)
+
+
+def test_hr_may_download_and_missing_key_is_404():
+    doc, url = _make_doc(key="docs/hr-visible.pdf")
+    # HR has org-wide visibility: the same key the outsider is refused.
+    r = client.get(url, headers=HR_H)
+    assert r.status_code == 200, r.text
+    assert r.content == b"handbook-bytes", r.content[:40]
+    # A key that resolves inside the root but names no file is 404.
+    r = client.get("/api/v1/files/docs/does-not-exist.pdf", headers=ADMIN_H)
+    assert r.status_code == 404, (r.status_code, r.text[:200])
+
+
 def test_migration_0040_upgrades_a_fresh_database_to_head():
     tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False).name
     try:
@@ -515,6 +604,8 @@ def main():
         ("a second upload appends version 2, oldest first", test_second_upload_appends_version_2_in_order),
         ("acknowledgement works once per account", test_ack_once_per_account),
         ("outsider ack/versions are refused without rows", test_outsider_ack_and_versions_are_refused_without_rows),
+        ("cross-user document download is 403 without logging", test_cross_user_download_is_403_without_logging),
+        ("HR may download; a missing key is 404", test_hr_may_download_and_missing_key_is_404),
         ("traversal download is 404 without logging", test_traversal_download_is_404_without_logging),
         ("download logs access and requires a token", test_download_logs_access_and_requires_auth),
         ("expiry marks only Active past-due documents", test_expiry_sweep_marks_only_active_past_due),

@@ -158,7 +158,7 @@ export default function Platform() {
           <div className="flex flex-wrap gap-2 mb-4">
             {TABS.map((t) => <Skeleton key={t.key} className="h-9 w-28" />)}
           </div>
-          <div className="mk-card p-4">
+          <div className="card p-4">
             {[0, 1, 2].map((i) => <Skeleton key={i} className="h-4 w-full mb-3 last:mb-0" />)}
           </div>
         </div>
@@ -637,7 +637,7 @@ export default function Platform() {
             )}
 
             {t.key === "importexport" && (
-              <div className="mk-card p-5">
+              <div className="card p-5">
                 <h2 className="mk-h2 text-fg mb-3">Data Import / Export</h2>
                 {entities.length > 0 ? (
                   <>

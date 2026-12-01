@@ -42,7 +42,7 @@ export function CreateForm({ legend, hint, fields, onSubmit, submitLabel }: Crea
   }
 
   return (
-    <form onSubmit={handleSubmit} className={cn("mb-4 mk-card p-4", "border border-border")}>
+    <form onSubmit={handleSubmit} className={cn("mb-4 card p-4", "border border-border")}>
       <h2 className="mk-h2 text-fg mb-1">{legend}</h2>
       {hint && <p className="text-sm text-fg-muted mb-3">{hint}</p>}
       {error && <Alert tone="error" className="mb-3">{error}</Alert>}

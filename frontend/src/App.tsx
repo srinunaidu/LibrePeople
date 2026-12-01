@@ -4,6 +4,7 @@ import { ErrorProvider, useError } from "@/context/ErrorContext"
 import { TenantProvider } from "@/context/TenantContext"
 import { Suspense, lazy } from "react"
 import { ProtectedRoute } from "@/components/ProtectedRoute"
+import { AliasRedirect } from "@/components/AliasRedirect"
 import { PageSkeleton } from "@/components/ui/page-skeleton"
 import { ThemeProvider } from "@/context/ThemeContext"
 import { QueryProvider } from "@/components/QueryProvider"
@@ -12,6 +13,7 @@ import { Toaster } from "@/components/ui"
 // Public pages (lazy loaded)
 const Homepage = lazy(() => import("@/pages/Homepage"))
 const Login = lazy(() => import("@/pages/Login"))
+const Setup = lazy(() => import("@/pages/Setup"))
 const ChangePassword = lazy(() => import("@/pages/ChangePassword"))
 const ImportPage = lazy(() => import("@/pages/Import"))
 const Mfa = lazy(() => import("@/pages/Mfa"))
@@ -50,6 +52,7 @@ const LeaveLedger = lazy(() => import("@/pages/leave/LeaveLedger"))
 const Expenses = lazy(() => import("@/pages/expenses/Expenses"))
 const ExpenseDetail = lazy(() => import("@/pages/expenses/ExpenseDetail"))
 const ExpenseNew = lazy(() => import("@/pages/expenses/ExpenseNew"))
+const ExpenseQueueGate = lazy(() => import("@/pages/expenses/QueueGate").then((m) => ({ default: m.ExpenseQueueGate })))
 const OnboardingConfig = lazy(() => import("@/pages/onboarding/OnboardingConfig"))
 const Offboarding = lazy(() => import("@/pages/Offboarding"))
 const Assets = lazy(() => import("@/pages/Assets"))
@@ -118,6 +121,7 @@ const HardConstraints = lazy(() => import("@/pages/admin/HardConstraints"))
 const HeadcountCost = lazy(() => import("@/pages/admin/HeadcountCost"))
 const HiringPlans = lazy(() => import("@/pages/admin/HiringPlans"))
 const HistoricalRecord = lazy(() => import("@/pages/admin/HistoricalRecord"))
+const CompanySettings = lazy(() => import("@/pages/admin/CompanySettings"))
 const ImprovementPlans = lazy(() => import("@/pages/admin/ImprovementPlans"))
 const InformationCollection = lazy(() => import("@/pages/admin/InformationCollection"))
 const InterviewScheduling = lazy(() => import("@/pages/admin/InterviewScheduling"))
@@ -150,7 +154,6 @@ const ResumableChecklists = lazy(() => import("@/pages/admin/ResumableChecklists
 const SalaryRevisions = lazy(() => import("@/pages/admin/SalaryRevisions"))
 const SavedViews = lazy(() => import("@/pages/admin/SavedViews"))
 const ScheduleViews = lazy(() => import("@/pages/admin/ScheduleViews"))
-const ScheduledReporting = lazy(() => import("@/pages/admin/ScheduledReporting"))
 const ShiftBasedAttendance = lazy(() => import("@/pages/admin/ShiftBasedAttendance"))
 const SkillGaps = lazy(() => import("@/pages/admin/SkillGaps"))
 const SkillTaxonomy = lazy(() => import("@/pages/admin/SkillTaxonomy"))
@@ -191,6 +194,11 @@ function AppRoutes() {
       <Route path="/platform/compliance" element={<Compliance />} />
       <Route path="/platform/integrations" element={<ProtectedRoute><IntegrationsHub /></ProtectedRoute>} />
       <Route path="/login" element={<Login />} />
+      {/* First-run setup wizard (company → admin → verify). Public by
+          necessity: a fresh install has no credentials yet. The page itself
+          redirects to /login once GET /onboarding-portal/setup/status
+          reports needs_setup: false. */}
+      <Route path="/setup" element={<Setup />} />
       <Route path="/change-password" element={<ProtectedRoute allowPasswordChange><ChangePassword /></ProtectedRoute>} />
       <Route path="/solutions" element={<Solutions />} />
       <Route path="/industries" element={<Industries />} />
@@ -225,7 +233,7 @@ function AppRoutes() {
       <Route path="/leave" element={<ProtectedRoute><Leave /></ProtectedRoute>} />
       <Route path="/leave/ledger" element={<ProtectedRoute><LeaveLedger /></ProtectedRoute>} />
       <Route path="/leave/ledger/:employeeId" element={<ProtectedRoute><LeaveLedger /></ProtectedRoute>} />
-      <Route path="/onboarding-config" element={<ProtectedRoute><OnboardingConfig /></ProtectedRoute>} />
+      <Route path="/onboarding-config" element={<ProtectedRoute><AliasRedirect to="/onboarding" /></ProtectedRoute>} />
       <Route path="/offboarding" element={<ProtectedRoute><Offboarding /></ProtectedRoute>} />
       <Route path="/assets" element={<ProtectedRoute><Assets /></ProtectedRoute>} />
       <Route path="/my-assets" element={<ProtectedRoute><MyAssets /></ProtectedRoute>} />
@@ -253,7 +261,10 @@ function AppRoutes() {
       <Route path="/data-quality" element={<ProtectedRoute><DataQuality /></ProtectedRoute>} />
       <Route path="/import" element={<ProtectedRoute><ImportPage /></ProtectedRoute>} />
       <Route path="/jobs" element={<ProtectedRoute><Jobs /></ProtectedRoute>} />
-      <Route path="/mfa" element={<ProtectedRoute><Mfa /></ProtectedRoute>} />
+      {/* MFA: public with internal gating. The login-time challenge runs
+          without a session (challenge token only); enrolment management
+          needs one and redirects to /login otherwise. */}
+      <Route path="/mfa" element={<Mfa />} />
 
       {/* Admin pages */}
       {/* D1 (portals-completion) FAIL CLOSED: branding/entitlements backend
@@ -265,51 +276,54 @@ function AppRoutes() {
           SuperAdmin-only, matching POST /auth/users/{id}/impersonate. */}
       <Route path="/admin/users" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><UserAdmin /></ProtectedRoute>} />
       <Route path="/admin/branding" element={<ProtectedRoute roles={["SuperAdmin"]}><TenantBranding /></ProtectedRoute>} />
+      {/* Settings → Company edit flow for existing tenants (SuperAdmin).
+          Deliberately a different route from the first-run /setup wizard. */}
+      <Route path="/admin/company" element={<ProtectedRoute roles={["SuperAdmin"]}><CompanySettings /></ProtectedRoute>} />
       <Route path="/admin/entitlements" element={<ProtectedRoute roles={["SuperAdmin"]}><ModuleEntitlements /></ProtectedRoute>} />
       <Route path="/admin/workflow" element={<ProtectedRoute roles={["SuperAdmin", "HR", "Manager"]}><WorkflowApproval /></ProtectedRoute>} />
       <Route path="/admin/integrations" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><IntegrationCredentials /></ProtectedRoute>} />
-      <Route path="/admin/backup" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><BackupRestore /></ProtectedRoute>} />
+      <Route path="/admin/backup" element={<ProtectedRoute roles={["SuperAdmin"]}><BackupRestore /></ProtectedRoute>} />
       <Route path="/admin/updates" element={<ProtectedRoute roles={["SuperAdmin"]}><Updates /></ProtectedRoute>} />
       <Route path="/admin/feature-flags" element={<ProtectedRoute roles={["SuperAdmin"]}><FeatureFlags /></ProtectedRoute>} />
       <Route path="/admin/locale" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><LocaleConfig /></ProtectedRoute>} />
       <Route path="/admin/retention-export" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><RetentionExport /></ProtectedRoute>} />
       <Route path="/admin/candidate-stages" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><CandidateStages /></ProtectedRoute>} />
-      <Route path="/admin/rc-03" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><Navigate to="/admin/candidate-stages" replace /></ProtectedRoute>} />
-      <Route path="/admin/project-status" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><Navigate to="/project-status" replace /></ProtectedRoute>} />
-      <Route path="/admin/design-gallery" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><Navigate to="/design-gallery" replace /></ProtectedRoute>} />
-      <Route path="/admin/theme" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><Navigate to="/theme" replace /></ProtectedRoute>} />
+      <Route path="/admin/rc-03" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><AliasRedirect to="/admin/candidate-stages" /></ProtectedRoute>} />
+      <Route path="/admin/project-status" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><AliasRedirect to="/project-status" /></ProtectedRoute>} />
+      <Route path="/admin/design-gallery" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><AliasRedirect to="/design-gallery" /></ProtectedRoute>} />
+      <Route path="/admin/theme" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><AliasRedirect to="/theme" /></ProtectedRoute>} />
       {/* Marketing aliases removed (admin-cleanup): same components reachable at
           /solutions /resources /about /careers /contact /privacy /terms /docs
           /pricing /security /faq /industries/:slug /compare/:competitor /design.
           /admin/platform-showcase kept — no non-admin route renders it. */}
       <Route path="/admin/platform-showcase" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><PlatformShowcase /></ProtectedRoute>} />
 
-      {/* R6/R7/R8 Features — code-named aliases below are guarded Navigate
-          redirects to their canonical screen (Phase C: one screen per
-          function; old bookmarks keep working). */}
-      <Route path="/admin/ad-03" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><Navigate to="/admin/locale" replace /></ProtectedRoute>} />
-      <Route path="/admin/ad-09" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><Navigate to="/admin/retention-export" replace /></ProtectedRoute>} />
-      <Route path="/admin/hr-01" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><Navigate to="/people" replace /></ProtectedRoute>} />
-      <Route path="/admin/hr-05" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><Navigate to="/admin/multi-location-assignments" replace /></ProtectedRoute>} />
-      <Route path="/admin/lv-01" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><Navigate to="/admin/leave-types" replace /></ProtectedRoute>} />
-      <Route path="/admin/rc-05" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><Navigate to="/admin/offer-approvals" replace /></ProtectedRoute>} />
-      <Route path="/admin/sc-04" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><Navigate to="/admin/hard-constraints" replace /></ProtectedRoute>} />
-      <Route path="/admin/sc-07" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><Navigate to="/admin/coverage-gaps" replace /></ProtectedRoute>} />
-      <Route path="/admin/sc-10" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><Navigate to="/admin/planned-vs-actual" replace /></ProtectedRoute>} />
-      <Route path="/admin/tm-02" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><Navigate to="/admin/attendance-policies" replace /></ProtectedRoute>} />
-      <Route path="/admin/tm-03" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><Navigate to="/admin/cross-midnight-overtime" replace /></ProtectedRoute>} />
-      <Route path="/admin/tm-04" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><Navigate to="/admin/shift-based-attendance" replace /></ProtectedRoute>} />
-      <Route path="/admin/tm-05" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><Navigate to="/admin/timesheet-lock" replace /></ProtectedRoute>} />
-      <Route path="/admin/an-06" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><Navigate to="/admin/plan-reconciliation" replace /></ProtectedRoute>} />
-      <Route path="/admin/bn-02" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><Navigate to="/admin/employer-contributions" replace /></ProtectedRoute>} />
-      <Route path="/admin/ai-02" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><Navigate to="/admin/document-classification" replace /></ProtectedRoute>} />
-      <Route path="/admin/ob-04" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><Navigate to="/admin/probation-tracking" replace /></ProtectedRoute>} />
+      {/* R6/R7/R8 Features — code-named aliases below are single-hop
+          guarded AliasRedirect hops to their canonical screen (Phase C: one
+          screen per function; old bookmarks keep working). */}
+      <Route path="/admin/ad-03" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><AliasRedirect to="/admin/locale" /></ProtectedRoute>} />
+      <Route path="/admin/ad-09" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><AliasRedirect to="/admin/retention-export" /></ProtectedRoute>} />
+      <Route path="/admin/hr-01" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><AliasRedirect to="/people" /></ProtectedRoute>} />
+      <Route path="/admin/hr-05" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><AliasRedirect to="/admin/multi-location-assignments" /></ProtectedRoute>} />
+      <Route path="/admin/lv-01" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><AliasRedirect to="/admin/leave-types" /></ProtectedRoute>} />
+      <Route path="/admin/rc-05" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><AliasRedirect to="/admin/offer-approvals" /></ProtectedRoute>} />
+      <Route path="/admin/sc-04" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><AliasRedirect to="/admin/hard-constraints" /></ProtectedRoute>} />
+      <Route path="/admin/sc-07" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><AliasRedirect to="/admin/coverage-gaps" /></ProtectedRoute>} />
+      <Route path="/admin/sc-10" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><AliasRedirect to="/admin/planned-vs-actual" /></ProtectedRoute>} />
+      <Route path="/admin/tm-02" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><AliasRedirect to="/admin/attendance-policies" /></ProtectedRoute>} />
+      <Route path="/admin/tm-03" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><AliasRedirect to="/admin/cross-midnight-overtime" /></ProtectedRoute>} />
+      <Route path="/admin/tm-04" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><AliasRedirect to="/admin/shift-based-attendance" /></ProtectedRoute>} />
+      <Route path="/admin/tm-05" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><AliasRedirect to="/admin/timesheet-lock" /></ProtectedRoute>} />
+      <Route path="/admin/an-06" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><AliasRedirect to="/admin/plan-reconciliation" /></ProtectedRoute>} />
+      <Route path="/admin/bn-02" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><AliasRedirect to="/platform/benefits" /></ProtectedRoute>} />
+      <Route path="/admin/ai-02" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><AliasRedirect to="/admin/document-classification" /></ProtectedRoute>} />
+      <Route path="/admin/ob-04" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><AliasRedirect to="/admin/probation-tracking" /></ProtectedRoute>} />
       <Route path="/admin/ai-04" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><AI04Summarisation /></ProtectedRoute>} />
       <Route path="/admin/ai-03" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><AIDrafting /></ProtectedRoute>} />
       <Route path="/admin/announcements-directory" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><AnnouncementsDirectory /></ProtectedRoute>} />
       <Route path="/admin/attendance-policies" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><AttendancePolicies /></ProtectedRoute>} />
       <Route path="/admin/availability-leave" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><AvailabilityLeave /></ProtectedRoute>} />
-      <Route path="/admin/backup-restore" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><Navigate to="/admin/backup" replace /></ProtectedRoute>} />
+      <Route path="/admin/backup-restore" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><AliasRedirect to="/admin/backup" /></ProtectedRoute>} />
       <Route path="/admin/bank-export" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><BankExport /></ProtectedRoute>} />
       <Route path="/admin/certifications" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><Certifications /></ProtectedRoute>} />
       <Route path="/admin/competency-calibration" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><CompetencyCalibration /></ProtectedRoute>} />
@@ -317,17 +331,17 @@ function AppRoutes() {
       <Route path="/admin/coverage-gaps" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><CoverageGaps /></ProtectedRoute>} />
       <Route path="/admin/cross-midnight-overtime" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><CrossMidnightOvertime /></ProtectedRoute>} />
       <Route path="/admin/custom-fields" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><CustomFields /></ProtectedRoute>} />
-      <Route path="/admin/data-quality" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><Navigate to="/data-quality" replace /></ProtectedRoute>} />
+      <Route path="/admin/data-quality" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><AliasRedirect to="/data-quality" /></ProtectedRoute>} />
       <Route path="/admin/demand-forecasting" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><DemandForecasting /></ProtectedRoute>} />
       <Route path="/admin/demand-staffing" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><DemandStaffing /></ProtectedRoute>} />
       <Route path="/admin/departments-cost-centres" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><DepartmentsCostCentres /></ProtectedRoute>} />
       <Route path="/admin/document-classification" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><DocumentClassification /></ProtectedRoute>} />
       <Route path="/admin/documents-expiry" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><DocumentsExpiry /></ProtectedRoute>} />
       <Route path="/admin/documents" element={<ProtectedRoute roles={["SuperAdmin", "HR", "Manager", "Associate"]}><DocumentsLibrary /></ProtectedRoute>} />
-      <Route path="/admin/essprofile" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><ESSProfile /></ProtectedRoute>} />
+      <Route path="/admin/essprofile" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><AliasRedirect to="/ess" /></ProtectedRoute>} />
       <Route path="/admin/earnings-deductions" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><EarningsDeductions /></ProtectedRoute>} />
       <Route path="/admin/er-cases" element={<ProtectedRoute roles={["SuperAdmin", "HR", "Manager"]}><ERCases /></ProtectedRoute>} />
-      <Route path="/admin/employer-contributions" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><EmployerContributions /></ProtectedRoute>} />
+      <Route path="/admin/employer-contributions" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><AliasRedirect to="/platform/benefits" /></ProtectedRoute>} />
       <Route path="/admin/employment-status" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><EmploymentStatus /></ProtectedRoute>} />
       <Route path="/admin/equipment-access" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><EquipmentAccess /></ProtectedRoute>} />
       <Route path="/admin/export-erasure" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><ExportErasure /></ProtectedRoute>} />
@@ -343,7 +357,7 @@ function AppRoutes() {
       <Route path="/admin/historical-record" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><HistoricalRecord /></ProtectedRoute>} />
       <Route path="/admin/improvement-plans" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><ImprovementPlans /></ProtectedRoute>} />
       <Route path="/admin/information-collection" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><InformationCollection /></ProtectedRoute>} />
-      <Route path="/admin/integration-credentials" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><Navigate to="/admin/integrations" replace /></ProtectedRoute>} />
+      <Route path="/admin/integration-credentials" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><AliasRedirect to="/admin/integrations" /></ProtectedRoute>} />
       <Route path="/admin/integrations-hub" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><IntegrationsHub /></ProtectedRoute>} />
       <Route path="/admin/interview-scheduling" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><InterviewScheduling /></ProtectedRoute>} />
       <Route path="/admin/jurisdiction-rules" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><JurisdictionRules /></ProtectedRoute>} />
@@ -352,13 +366,13 @@ function AppRoutes() {
       <Route path="/admin/learning-paths" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><LearningPaths /></ProtectedRoute>} />
       <Route path="/admin/leave-to-payroll" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><LeaveToPayroll /></ProtectedRoute>} />
       <Route path="/admin/leave-types" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><LeaveTypes /></ProtectedRoute>} />
-      <Route path="/admin/locale-config" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><Navigate to="/admin/locale" replace /></ProtectedRoute>} />
+      <Route path="/admin/locale-config" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><AliasRedirect to="/admin/locale" /></ProtectedRoute>} />
       <Route path="/admin/manager-assignments" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><ManagerAssignments /></ProtectedRoute>} />
       <Route path="/admin/manager-availability" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><ManagerAvailability /></ProtectedRoute>} />
       <Route path="/admin/mentoring-development" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><MentoringDevelopment /></ProtectedRoute>} />
       <Route path="/admin/mobile-interaction" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><MobileInteraction /></ProtectedRoute>} />
       <Route path="/admin/model-versioning" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><ModelVersioning /></ProtectedRoute>} />
-      <Route path="/admin/module-entitlements" element={<ProtectedRoute roles={["SuperAdmin"]}><Navigate to="/admin/entitlements" replace /></ProtectedRoute>} />
+      <Route path="/admin/module-entitlements" element={<ProtectedRoute roles={["SuperAdmin"]}><AliasRedirect to="/admin/entitlements" /></ProtectedRoute>} />
       <Route path="/admin/multi-location-assignments" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><MultiLocationAssignments /></ProtectedRoute>} />
       <Route path="/admin/offer-approvals" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><OfferApprovals /></ProtectedRoute>} />
       <Route path="/admin/org-chart" element={<ProtectedRoute roles={["SuperAdmin", "HR", "Manager", "Associate"]}><OrgChart /></ProtectedRoute>} />
@@ -377,7 +391,7 @@ function AppRoutes() {
       <Route path="/admin/salary-revisions" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><SalaryRevisions /></ProtectedRoute>} />
       <Route path="/admin/saved-views" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><SavedViews /></ProtectedRoute>} />
       <Route path="/admin/schedule-views" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><ScheduleViews /></ProtectedRoute>} />
-      <Route path="/admin/scheduled-reporting" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><ScheduledReporting /></ProtectedRoute>} />
+      <Route path="/admin/scheduled-reporting" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><AliasRedirect to="/reports" /></ProtectedRoute>} />
       <Route path="/admin/shift-based-attendance" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><ShiftBasedAttendance /></ProtectedRoute>} />
       <Route path="/admin/skill-gaps" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><SkillGaps /></ProtectedRoute>} />
       <Route path="/admin/skill-taxonomy" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><SkillTaxonomy /></ProtectedRoute>} />
@@ -388,21 +402,23 @@ function AppRoutes() {
       <Route path="/admin/team-availability" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><TeamAvailability /></ProtectedRoute>} />
       <Route path="/admin/templates-drafts-publish" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><TemplatesDraftsPublish /></ProtectedRoute>} />
       <Route path="/admin/ten-step-journey" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><TenStepJourney /></ProtectedRoute>} />
-      <Route path="/admin/tenant-branding" element={<ProtectedRoute roles={["SuperAdmin"]}><Navigate to="/admin/branding" replace /></ProtectedRoute>} />
+      <Route path="/admin/tenant-branding" element={<ProtectedRoute roles={["SuperAdmin"]}><AliasRedirect to="/admin/branding" /></ProtectedRoute>} />
       <Route path="/admin/timesheet-lock" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><TimesheetLock /></ProtectedRoute>} />
       <Route path="/admin/timesheets" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><Timesheets /></ProtectedRoute>} />
       <Route path="/admin/training-assignments" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><TrainingAssignments /></ProtectedRoute>} />
       <Route path="/admin/transfer-promotion" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><TransferPromotion /></ProtectedRoute>} />
-      <Route path="/admin/user-admin" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><Navigate to="/admin/users" replace /></ProtectedRoute>} />
+      <Route path="/admin/user-admin" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><AliasRedirect to="/admin/users" /></ProtectedRoute>} />
       <Route path="/admin/validation-duplicates" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><ValidationDuplicates /></ProtectedRoute>} />
-      <Route path="/admin/workflow-approval" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><Navigate to="/admin/workflow" replace /></ProtectedRoute>} />
+      <Route path="/admin/workflow-approval" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><AliasRedirect to="/admin/workflow" /></ProtectedRoute>} />
       <Route path="/admin/break-glass" element={<ProtectedRoute roles={["SuperAdmin"]}><BreakGlass /></ProtectedRoute>} />
       <Route path="/admin/compliance" element={<ProtectedRoute roles={["SuperAdmin", "HR"]}><ComplianceCenter /></ProtectedRoute>} />
 
-      {/* LP-EXP-001/002/003 — expenses (employee + approver UI, server-scoped) */}
-      <Route path="/expenses" element={<ProtectedRoute><Expenses /></ProtectedRoute>} />
-      <Route path="/expenses/new" element={<ProtectedRoute><ExpenseNew /></ProtectedRoute>} />
-      <Route path="/expenses/:id" element={<ProtectedRoute><ExpenseDetail /></ProtectedRoute>} />
+      {/* LP-EXP-001/002/003 — expenses (employee + approver UI, server-scoped).
+          Hidden while the shared queue is not live (wave-6 §5.8): the gate
+          renders a not-live notice instead of the claims UI. */}
+      <Route path="/expenses" element={<ProtectedRoute><ExpenseQueueGate><Expenses /></ExpenseQueueGate></ProtectedRoute>} />
+      <Route path="/expenses/new" element={<ProtectedRoute><ExpenseQueueGate><ExpenseNew /></ExpenseQueueGate></ProtectedRoute>} />
+      <Route path="/expenses/:id" element={<ProtectedRoute><ExpenseQueueGate><ExpenseDetail /></ExpenseQueueGate></ProtectedRoute>} />
 
       {/* Single-tenant install: legacy /t/:slug/* URLs redirect to the bare
           path (slug dropped, remainder + query preserved). Client-side

@@ -539,3 +539,79 @@ paths:
           description: OK.
         '401':
           $ref: '#/components/responses/Unauthorized'
+
+# --- Wave 4: shared approval queue drives time decisions (§5.4/§5.7) --------
+# Timesheet submit → approve/return and correction approve/reject route
+# through the shared approval service (app/services/approval.py): the same
+# manager-line/HR/delegation authority (403 fail-closed), the same
+# note-required-on-reject rule (422), the same acted-at audit. Deciding
+# without a pending shared row is refused (422 approval_required): there is
+# no private per-module approve path.
+#
+# Corrections store orig + new + reason and preserve history: approving a
+# correction applies the requested times to the entry and persists the
+# before-snapshot on the correction (original_clock_in/out) beside the
+# decision note, so the overwritten times stay reviewable.
+  /time/timesheets/{timesheet_id}/return:
+    post:
+      operationId: timeReturnTimesheet
+      tags:
+      - time
+      security:
+      - bearerAuth: []
+      summary: Return a submitted timesheet for rework
+      description: 'The shared record rejection path for timesheets: a note is required, acted-at and
+        approver are recorded on the queue row, and the timesheet goes back to Draft for resubmission.
+        No new status value is introduced.'
+      parameters:
+      - name: timesheet_id
+        in: path
+        required: true
+        description: Identifier of the timesheet.
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - note
+              properties:
+                note:
+                  type: string
+                  description: Why the timesheet is returned (required).
+      responses:
+        '200':
+          description: The timesheet was returned to Draft.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+  /approvals/by-subject/time_correction/{correction_id}/approve:
+    post:
+      operationId: approvalsApproveCorrectionBySubject
+      tags:
+      - time
+      security:
+      - bearerAuth: []
+      summary: Approve a time correction via the shared service
+      description: 'Decision-only routing (no queue row: corrections are sub-timesheet fixes). The shared
+        authority check applies and the orig before-snapshot plus the requested times and the reason are
+        preserved on the correction.'
+      responses:
+        '200':
+          description: The correction was approved and applied.
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationError'

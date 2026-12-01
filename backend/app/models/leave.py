@@ -161,6 +161,22 @@ class LeaveRequest(Base):
     created_at: Mapped[DateTime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     # Tracks whether the ledger entry was created for this request
     balance_applied: Mapped[bool] = mapped_column(Boolean, default=False)
+    # The shared approval row driving this request (one queue, §5.7).
+    # Nullable so pre-queue rows backfill rather than break; new and
+    # backfilled rows always carry one. No status semantics change: the
+    # ``status`` column keeps its Pending/Approved/Rejected/Cancelled FSM.
+    #
+    # Deliberately a *logical* FK (no DB-level FOREIGN KEY): the frozen
+    # baseline builds frozen tables from live model metadata, so a
+    # DB constraint to the not-yet-created ``approvals`` table would break
+    # fresh-database migration runs that reflect this table before 0056.
+    # Integrity is enforced by the approval service (no-bypass guard).
+    approval_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
 
     employee = relationship("Employee")
     leave_type = relationship("LeaveType")
+    approval = relationship(
+        "Approval",
+        primaryjoin="foreign(LeaveRequest.approval_id) == Approval.id",
+        viewonly=True,
+    )

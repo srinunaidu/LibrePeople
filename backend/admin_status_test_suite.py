@@ -43,10 +43,32 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from app.main import app  # noqa: E402
 from app.core.database import Base, engine, SessionLocal  # noqa: E402
-from app.core.security import get_password_hash  # noqa: E402
+from app.core.mfa import generate_totp_secret  # noqa: E402
+from app.core.security import encrypt_secret, get_password_hash  # noqa: E402
 from app.models.audit import AuditLog  # noqa: E402
 from app.models.job_queue import JobQueue  # noqa: E402
 from app.models.user import User  # noqa: E402
+
+# The contract's single pytest command collects every suite file into ONE
+# process, but each suite authors its own process (own temp DATABASE_URL).
+# Rebind the engine + session factory to this suite's URL so suites stay
+# isolated under the shared process. Production code is untouched.
+import app.api.deps as _iso_deps  # noqa: E402
+import app.core.database as _iso_db  # noqa: E402
+from sqlalchemy import create_engine as _iso_mkengine  # noqa: E402
+from sqlalchemy.orm import sessionmaker as _iso_mksessions  # noqa: E402
+from sqlalchemy.pool import NullPool as _iso_NullPool  # noqa: E402
+
+_iso_fresh = _iso_mkengine(
+    os.environ["DATABASE_URL"],
+    poolclass=_iso_NullPool,
+    connect_args={"check_same_thread": False},
+)
+_iso_db.engine = _iso_fresh
+_iso_db.SessionLocal = _iso_mksessions(autocommit=False, autoflush=False, bind=_iso_fresh)
+_iso_deps.SessionLocal = _iso_db.SessionLocal
+engine = _iso_fresh
+SessionLocal = _iso_db.SessionLocal
 
 Base.metadata.create_all(bind=engine)
 
@@ -87,6 +109,10 @@ for role, username in ROLE_ACCOUNTS.items():
     if existing:
         db.delete(existing)
 db.commit()
+#: Fixture TOTP secrets: every role account here is flagged MFA-enrolled, so
+#: each login answers 202 mfa_required (access None, challenge-only) and
+#: finishes at the challenge; the secrets stand in for the authenticator app.
+_STATUS_SECRETS = {u: generate_totp_secret() for u in ROLE_ACCOUNTS.values()}
 for role, username in ROLE_ACCOUNTS.items():
     db.add(
         User(
@@ -96,16 +122,28 @@ for role, username in ROLE_ACCOUNTS.items():
             role=role,
             is_active=True,
             mfa_enabled=True,
+            mfa_secret_hash=encrypt_secret(_STATUS_SECRETS[username]),
         )
     )
 db.commit()
 
 
 def H(username: str) -> dict:
-    tok = client.post(
+    import pyotp as _status_pyotp
+
+    r = client.post(
         LOGIN, json={"username": username, "password": PASSWORD}
-    ).json()["access_token"]
-    return {"Authorization": f"Bearer {tok}"}
+    )
+    if r.status_code == 202 and r.json().get("mfa_required"):
+        assert r.json().get("access_token") is None
+        r = client.post(
+            "/api/v1/auth/mfa/challenge",
+            json={
+                "mfa_token": r.json()["mfa_token"],
+                "totp_code": _status_pyotp.TOTP(_STATUS_SECRETS[username]).now(),
+            },
+        )
+    return {"Authorization": f"Bearer {r.json()['access_token']}"}
 
 
 def codes(body) -> set:
@@ -193,6 +231,35 @@ jobs_after = db.query(JobQueue).count()
 check("repeated reads stay 200", r1.status_code == 200 and r2.status_code == 200)
 check("no audit row is written", audit_after == audit_before, f"{audit_before} -> {audit_after}")
 check("no job row changes", jobs_after == jobs_before, f"{jobs_before} -> {jobs_after}")
+
+print("-- last proven restore drill (wave7 criterion 8) --")
+from app.core.config import settings as _status_settings  # noqa: E402
+
+_at, _tgt, _res = (
+    _status_settings.BACKUP_LAST_DRILL_AT,
+    _status_settings.BACKUP_LAST_DRILL_TARGET,
+    _status_settings.BACKUP_LAST_DRILL_RESULT,
+)
+_status_settings.BACKUP_LAST_DRILL_AT = "2026-11-30T12:00:00+00:00"
+_status_settings.BACKUP_LAST_DRILL_TARGET = "sqlite:////tmp/wave7-drill-restore.db"
+_status_settings.BACKUP_LAST_DRILL_RESULT = "restore-ok"
+try:
+    r = client.get(STATUS, headers=admin_headers)
+    drill = (r.json().get("backup") or {}).get("last_drill")
+finally:
+    _status_settings.BACKUP_LAST_DRILL_AT = _at
+    _status_settings.BACKUP_LAST_DRILL_TARGET = _tgt
+    _status_settings.BACKUP_LAST_DRILL_RESULT = _res
+check("a recorded drill is surfaced on the backup block", isinstance(drill, dict), f"got {drill}")
+check("the drill carries when/into-what/result",
+      str(drill.get("at")).startswith("2026-11-30T12:00:00")
+      and drill.get("target") == "sqlite:////tmp/wave7-drill-restore.db"
+      and drill.get("result") == "restore-ok",
+      f"got {drill}")
+r = client.get(STATUS, headers=admin_headers)
+check("an unrecorded drill is null, never invented",
+      (r.json().get("backup") or {}).get("last_drill") is None,
+      f"got {(r.json().get('backup') or {}).get('last_drill')}")
 
 print("=" * 68)
 print(f"RESULT: {RESULTS['pass']} passed, {RESULTS['fail']} failed")

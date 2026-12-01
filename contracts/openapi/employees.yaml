@@ -115,7 +115,9 @@ paths:
       - bearerAuth: []
       summary: Create an employee
       description: Creates an employee record. The employee number is optional; when it is omitted the
-        deployment allocates the next one. A number that is already taken returns 409 `duplicate_natural_key`.
+        deployment allocates the next one. An employee number or email address that is already taken —
+        compared case-insensitively within the caller's tenant — returns 409 `duplicate_natural_key` naming
+        the field (`employee_id` or `email`).
         A manager that does not exist, or a reporting line that would close a cycle, returns 422 `validation_error`.
         Creating an employee never creates a user account; use `POST /auth/users` for that.
       requestBody:
@@ -199,7 +201,8 @@ paths:
         move returns 409 `invalid_state_transition` naming the allowed next
         states. Moving to `Terminated` records the termination date (the one
         supplied by `effective_from` when none is set); moving to `Rehired`
-        clears it.
+        clears it. Deactivation is this move to `Terminated` — there is no
+        delete, and the record and its history stay readable.
 
         `effective_from` defaults to today. A **future** date is refused with
         422: the deployment has no scheduler, and recording a change that has

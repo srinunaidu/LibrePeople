@@ -67,6 +67,9 @@ HR_PASSWORD = "ResetHrPass12345!"
 TARGET_PASSWORD = "ResetTargetPass123!"
 
 _admin1_secret = generate_totp_secret()
+_admin2_secret = generate_totp_secret()
+_hr_secret = generate_totp_secret()
+_target_secret = generate_totp_secret()
 
 db = SessionLocal()
 db.add(User(
@@ -79,19 +82,32 @@ db.add(User(
     username="reset_admin2", email="reset_admin2@example.test",
     hashed_password=get_password_hash(ADMIN2_PASSWORD),
     role="SuperAdmin", is_active=True, mfa_enabled=True,
+    mfa_secret_hash=encrypt_secret(_admin2_secret),
 ))
 db.add(User(
     username="reset_hr", email="reset_hr@example.test",
     hashed_password=get_password_hash(HR_PASSWORD),
     role="HR", is_active=True, mfa_enabled=True,
+    mfa_secret_hash=encrypt_secret(_hr_secret),
 ))
 db.add(User(
     username="reset_target", email="reset_target@example.test",
     hashed_password=get_password_hash(TARGET_PASSWORD),
     role="HR", is_active=True, mfa_enabled=True,
+    mfa_secret_hash=encrypt_secret(_target_secret),
 ))
 db.commit()
 db.close()
+
+#: Fixture TOTP secrets for accounts that enrolled a real second factor
+#: (mfa_secret_hash set). Their logins answer 202 mfa_required and finish
+#: through the challenge above.
+_CHALLENGE_SECRETS = {
+    "reset_admin": _admin1_secret,
+    "reset_admin2": _admin2_secret,
+    "reset_hr": _hr_secret,
+    "reset_target": _target_secret,
+}
 
 client = TestClient(app, raise_server_exceptions=False)
 
@@ -103,7 +119,22 @@ def api(path: str) -> str:
 
 
 def login(username: str, password: str):
-    return client.post(api("/auth/login"), json={"username": username, "password": password})
+    r = client.post(api("/auth/login"), json={"username": username, "password": password})
+    if r.status_code == 202 and r.json().get("mfa_required"):
+        # Wave 5: an enrolled second factor finishes login at
+        # POST /auth/mfa/challenge — the password step mints no session
+        # tokens. The fixture secrets below stand in for the
+        # authenticator app.
+        secret = _CHALLENGE_SECRETS.get(username)
+        assert secret is not None, f"no fixture TOTP secret for {username}"
+        return client.post(
+            api("/auth/mfa/challenge"),
+            json={
+                "mfa_token": r.json()["mfa_token"],
+                "totp_code": pyotp.TOTP(secret).now(),
+            },
+        )
+    return r
 
 
 RESULTS = {"pass": 0, "fail": 0}

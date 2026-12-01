@@ -10663,6 +10663,103 @@ paths:
           $ref: '#/components/responses/InternalError'
         '503':
           $ref: '#/components/responses/DependencyUnavailable'
+  # --- Wave 4: shared approval queue (§5.7) --------------------------------
+  # One queue driving leave (§5.3) and time (§5.4). subject_type is
+  # {leave_request, timesheet, expense}: expense is accepted by the schema
+  # but no expense queue UI or decision path exists in this tier. Status is
+  # {pending, approved, rejected}; a note is required on rejection;
+  # acted-at records when, approver_id records who. Queue rows carry
+  # age-days (notify-only). Delegations are date-range grants; out-of-range
+  # or non-delegate decisions fail closed (403). Deciding without a pending
+  # shared row is refused (422 approval_required): no private bypass.
+  /approvals/queue:
+    get:
+      operationId: approvalsListQueue
+      tags:
+      - approvals
+      security:
+      - bearerAuth: []
+      summary: List the shared approval queue
+      description: 'Leave_request and timesheet subjects with age-days, scoped to the caller visibility.
+        Expense subjects are not listed (no expense queue UI in this tier).'
+      parameters:
+      - name: status
+        in: query
+        required: false
+        schema:
+          type: string
+          default: pending
+      - name: subject_type
+        in: query
+        required: false
+        schema:
+          type: string
+          enum:
+          - leave_request
+          - timesheet
+          - expense
+      responses:
+        '200':
+          description: The queue.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ApprovalOut'
+  /approvals/{approval_id}/approve:
+    post:
+      operationId: approvalsApprove
+      tags:
+      - approvals
+      security:
+      - bearerAuth: []
+      summary: Approve a queued subject
+      responses:
+        '200':
+          description: Approved; the domain row was updated in the same commit.
+  /approvals/{approval_id}/reject:
+    post:
+      operationId: approvalsReject
+      tags:
+      - approvals
+      security:
+      - bearerAuth: []
+      summary: Reject a queued subject (note required)
+      responses:
+        '200':
+          description: Rejected with the note stored on the shared record.
+  /approvals/by-subject/{subject_type}/{subject_id}/approve:
+    post:
+      operationId: approvalsApproveBySubject
+      tags:
+      - approvals
+      security:
+      - bearerAuth: []
+      summary: Approve without knowing the queue row id
+  /approvals/by-subject/{subject_type}/{subject_id}/reject:
+    post:
+      operationId: approvalsRejectBySubject
+      tags:
+      - approvals
+      security:
+      - bearerAuth: []
+      summary: Reject without knowing the queue row id (note required)
+  /approvals/delegations:
+    get:
+      operationId: approvalsListDelegations
+      tags:
+      - approvals
+      security:
+      - bearerAuth: []
+      summary: List delegations the caller granted or received
+    post:
+      operationId: approvalsCreateDelegation
+      tags:
+      - approvals
+      security:
+      - bearerAuth: []
+      summary: Grant a date-range delegation
 components:
   securitySchemes:
     bearerAuth:

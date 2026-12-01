@@ -40,7 +40,9 @@ from app.core.config import settings  # noqa: E402
 from app.core.database import Base, engine, SessionLocal  # noqa: E402
 from app.main import app, _document_path  # noqa: E402
 from app.models.user import User  # noqa: E402
-from app.core.security import get_password_hash  # noqa: E402
+import pyotp  # noqa: E402
+from app.core.mfa import generate_totp_secret  # noqa: E402
+from app.core.security import encrypt_secret, get_password_hash  # noqa: E402
 from app.storage import LocalStorage, get_storage  # noqa: E402
 from app.storage.url_rewrite import (  # noqa: E402
     NEW_PREFIX,
@@ -49,8 +51,30 @@ from app.storage.url_rewrite import (  # noqa: E402
     rewrite_prefix,
 )
 
+# The contract's single pytest command collects every suite file into ONE
+# process, but each suite authors its own process (own temp DATABASE_URL).
+# Rebind the engine + session factory to this suite's URL so suites stay
+# isolated under the shared process. Production code is untouched.
+import app.api.deps as _iso_deps  # noqa: E402
+import app.core.database as _iso_db  # noqa: E402
+from sqlalchemy import create_engine as _iso_mkengine  # noqa: E402
+from sqlalchemy.orm import sessionmaker as _iso_mksessions  # noqa: E402
+from sqlalchemy.pool import NullPool as _iso_NullPool  # noqa: E402
+
+_iso_fresh = _iso_mkengine(
+    os.environ["DATABASE_URL"],
+    poolclass=_iso_NullPool,
+    connect_args={"check_same_thread": False},
+)
+_iso_db.engine = _iso_fresh
+_iso_db.SessionLocal = _iso_mksessions(autocommit=False, autoflush=False, bind=_iso_fresh)
+_iso_deps.SessionLocal = _iso_db.SessionLocal
+engine = _iso_fresh
+SessionLocal = _iso_db.SessionLocal
+
 Base.metadata.create_all(bind=engine)
 db = SessionLocal()
+_FILES_ADMIN_SECRET = generate_totp_secret()
 db.add(
     User(
         username="files_admin",
@@ -59,6 +83,7 @@ db.add(
         role="SuperAdmin",
         is_active=True,
         mfa_enabled=True,  # item 10: privileged users are enrolled
+        mfa_secret_hash=encrypt_secret(_FILES_ADMIN_SECRET),
         password_changed_at=datetime.now(timezone.utc),
     )
 )
@@ -84,6 +109,12 @@ def _headers():
     r = client.post(
         "/api/v1/auth/login", json={"username": "files_admin", "password": "AdminPass12345!"}
     )
+    if r.status_code == 202 and r.json().get("mfa_required"):
+        assert r.json().get("access_token") is None, "challenge must carry no session token"
+        r = client.post(
+            "/api/v1/auth/mfa/challenge",
+            json={"mfa_token": r.json()["mfa_token"], "totp_code": pyotp.TOTP(_FILES_ADMIN_SECRET).now()},
+        )
     assert r.status_code == 200, r.text
     return {"Authorization": f"Bearer {r.json()['access_token']}"}
 
@@ -111,6 +142,40 @@ def test_download_requires_auth():
         f"GET without a token returned {r.status_code}: the download route is "
         "unauthorised until a token is presented"
     )
+
+
+def test_durable_adapter_survives_restart_with_same_bytes():
+    """Wave7 criterion 5: durability is the directory, not the process.
+
+    A fresh storage instance over the same STORAGE_BACKEND directory —
+    the shape a restarted process sees — reads back byte-identical
+    content. Bytes that lived only in process memory would fail this.
+    """
+    from app.storage.backends import LocalStorage  # noqa: E402
+
+    payload = b"restart-durable-bytes-" + os.urandom(16)
+    key = "docs/restart-probe.pdf"
+    first = get_storage()
+    first.save(key, payload, "application/pdf")
+    # A new instance over the same directory: the restarted process. (The
+    # directory comes from the live settings, which a shared pytest process
+    # freezes at the first suite's environment — the point is the bytes
+    # live in the directory, not in process memory.)
+    second = LocalStorage(settings.LOCAL_STORAGE_DIR)
+    assert second.exists(key), "bytes did not survive the instance boundary"
+    assert second.read(key) == payload, "bytes changed across the restart"
+    # Through HTTP as well: the route serves the same bytes.
+    r = client.get(f"/api/v1/files/{key}", headers=_headers())
+    assert r.status_code == 200, r.text
+    assert r.content == payload, r.content[:40]
+
+
+def test_backend_selection_is_single_durable_adapter():
+    """Wave7 criterion 5: exactly ONE adapter, selected by STORAGE_BACKEND."""
+    from app.storage.backends import LocalStorage  # noqa: E402
+
+    assert settings.STORAGE_BACKEND == "local", settings.STORAGE_BACKEND
+    assert isinstance(get_storage(), LocalStorage), type(get_storage())
 
 
 def test_path_resolver_rejects_traversal():
@@ -216,6 +281,8 @@ def main():
         ("unauthenticated /files StaticFiles mount is gone", test_static_mount_removed),
         ("stored documents served through the authorised route (authorized path)", test_download_authorized),
         ("download route refuses without a token (unauthorised path)", test_download_requires_auth),
+        ("durable adapter survives restart with same bytes", test_durable_adapter_survives_restart_with_same_bytes),
+        ("storage backend selection is one durable adapter", test_backend_selection_is_single_durable_adapter),
         ("path resolver rejects traversal", test_path_resolver_rejects_traversal),
         ("url_for generates the authorised prefix", test_url_for_uses_authorised_prefix),
         ("migration rewrites stored /files/ URLs on temporary SQLite", test_migration_rewrites_stored_urls),

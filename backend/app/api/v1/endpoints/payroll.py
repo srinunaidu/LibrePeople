@@ -12,11 +12,12 @@ from app.core.errors import ApiError, ErrorCategory, conflict, forbidden, not_fo
 from app.core.sensitive_fields import can_access_bank_tax, mask_bank_tax, refuse_bank_tax_write
 from app.core.idempotency import IdempotencyGuard, idempotency_key
 from app.core.audit import record_audit
-from app.core.visibility import apply_visibility, ensure_can_view_employee
+from app.core.visibility import apply_visibility, ensure_can_view_employee, ensure_can_view_employee_or_403
 from app.core.tenancy import tenant_column_criterion, tenant_id_for
 from app.models.employee import Employee, EmployeeHistory
 from app.models.leave import LeaveRequest, LeaveType
 from app.models.payroll import (
+    RUN_TYPES,
     EmployeePayProfile,
     PayComponent,
     PayRun,
@@ -129,7 +130,13 @@ def _pay_profile_response(profile: EmployeePayProfile, actor: User) -> dict:
             data["bank_account"] = decrypt_field(raw)
         except Exception:
             pass
-    return mask_bank_tax(data, actor.role)
+    masked = mask_bank_tax(data, actor.role)
+    # Wave-6 G5/criterion 9: bank account numbers are masked to ****1234 in
+    # every API response, for every role. The full number never leaves the
+    # server except inside the downloadable bank file itself.
+    if masked.get("bank_account"):
+        masked["bank_account"] = _mask_account_last4(masked.get("bank_account"))
+    return masked
 
 
 @router.get("/pay-profiles", response_model=list[EmployeePayProfileOut], operation_id="payrollListPayProfiles")
@@ -384,12 +391,186 @@ def _assert_transition(run: PayRun, target: str) -> None:
         )
 
 
+# --- Wave-6 honesty gates (Tier-1 money+statutory) --------------------------- #
+#
+# Only verified in-standard FY25-26 runs may pay. Everything else is withheld
+# with 409 `pay_withheld`, never calculated and never paid:
+#   * any period whose pay_date falls in FY26-27 or later (the fy2627
+#     skeleton pack is pending_verification and must never pay);
+#   * any run naming a demo/draft/skeleton pack (demo data must never pay);
+#   * any run whose governing pack is not verified (draft/pending/absent).
+# Gratuity (G2) is never computed here and never enters payable totals; bank
+# account numbers are masked to ****1234 everywhere except the downloadable
+# bank file itself (G5), which is audit-logged and Finalized-only.
+
+#: First day of FY26-27. IN periods paying on or after this date are withheld.
+FY2627_START = date(2026, 4, 1)
+
+#: Last payable day of FY25-26 (in-standard verified window).
+FY2526_END = date(2026, 3, 31)
+
+#: The withheld banner copy served with every 409 pay_withheld refusal.
+WITHHELD_COPY = (
+    "Payroll for this period is withheld: only verified in-standard FY25-26 "
+    "runs can be processed, approved, finalized, paid or downloaded. "
+    "FY26-27 periods and demo/draft/skeleton packs never pay. "
+    "Nothing was calculated and nothing was changed."
+)
+
+
+def _mask_account_last4(value: str | None) -> str | None:
+    """Mask a bank account number to ****1234 (G5/criterion 9).
+
+    The downloadable bank file carries full numbers because the bank needs
+    them; every API response, preview and log carries only the last four.
+    """
+    if not value:
+        return value
+    text = str(value)
+    digits = "".join(ch for ch in text if ch.isdigit())
+    tail = (digits or text)[-4:]
+    return f"****{tail}"
+
+
+def _period_pay_date(db: Session, run: PayRun):
+    period = db.query(PayrollPeriod).filter(PayrollPeriod.id == run.period_id).first()
+    return period.pay_date if period and period.pay_date else None
+
+
+def _refuse_withheld(action: str, reason: str, **details) -> None:
+    raise ApiError(
+        code="pay_withheld",
+        message=f"{WITHHELD_COPY} Action refused: {action}. {reason}",
+        category=ErrorCategory.CONFLICT,
+        status_code=409,
+        details={"action": action, "reason": reason, **details},
+    )
+
+
+def _honesty_gate(db: Session, run: PayRun, u, action: str, audit_refusal: bool = True) -> None:
+    """Refuse withheld work (409) before any mutating payroll transition.
+
+    Called by process/approve/finalize/payment/payslip-download/bank-file.
+    A 409 refusal writes nothing but the refusal audit row: no payslip, no
+    run change, no row that claims work was done. Anything else still needs
+    a verified pack in force, refused with the existing 422
+    `rule_pack_not_verified` — with the same single refusal audit row the
+    process path has always written. Dry-run previews pass
+    ``audit_refusal=False`` so a preview stays a zero-write operation.
+    """
+    from app.services.payroll_engine import is_payable_pack
+
+    pay_date = _period_pay_date(db, run)
+    jurisdiction = (run.jurisdiction or "").strip().upper()
+    # FY26-27+ is always withheld for IN, whatever the pack claims. The
+    # India financial year gates the India payroll lane; other
+    # jurisdictions keep their own verified packs and calendars.
+    if jurisdiction == "IN" and pay_date is not None and pay_date >= FY2627_START:
+        from app.rules.resolver import resolve_rule_pack as _resolve
+
+        _details = _resolve(jurisdiction, pay_date).details()
+        if audit_refusal:
+            _record_refusal(db, run, u, _details)
+        _refuse_withheld(
+            action,
+            f"period pay_date {pay_date.isoformat()} is in FY26-27 or later, "
+            "which is withheld until a verified FY26-27 pack exists.",
+            **_details,
+        )
+    # Demo/skeleton packs never pay, whatever the period says.
+    if not is_payable_pack(run.rule_pack_id):
+        if (run.rule_pack_id or "").strip():
+            _never = {
+                "jurisdiction": jurisdiction,
+                "pay_date": pay_date.isoformat() if pay_date else None,
+                "pack_status": "never_pay",
+            }
+            if audit_refusal:
+                _record_refusal(db, run, u, _never)
+            _refuse_withheld(
+                action,
+                f"rule pack '{run.rule_pack_id}' is a demo/skeleton pack "
+                "and can never pay.",
+                rule_pack_id=run.rule_pack_id,
+                **_never,
+            )
+    # Anything else still needs a verified pack in force on the pay date.
+    if pay_date is not None:
+        from app.rules.resolver import resolve_rule_pack
+
+        resolution = resolve_rule_pack(jurisdiction, pay_date)
+        if not resolution.is_verified:
+            details = resolution.details()
+            if audit_refusal:
+                _record_refusal(db, run, u, details)
+            raise validation("rule_pack_not_verified", _refusal_message(resolution), **details)
+
+
+def _require_verified_fy2526(db: Session, run: PayRun, action: str) -> None:
+    """G1: payment needs a verified in-standard FY25-26 run, else 409/422."""
+    from app.services.payroll_engine import is_payable_pack
+
+    pay_date = _period_pay_date(db, run)
+    jurisdiction = (run.jurisdiction or "").strip().upper()
+    if jurisdiction == "IN" and (pay_date is None or pay_date >= FY2627_START):
+        _refuse_withheld(
+            action,
+            "payment is only available for verified in-standard FY25-26 runs; "
+            f"this run pays on {pay_date.isoformat() if pay_date else 'an unknown date'}.",
+            pay_date=pay_date.isoformat() if pay_date else None,
+            jurisdiction=jurisdiction,
+        )
+    if jurisdiction == "IN" and pay_date is not None and pay_date > FY2526_END:
+        _refuse_withheld(
+            action,
+            "payment is only available for FY25-26 periods "
+            f"(2025-04-01..2026-03-31); this run pays on {pay_date.isoformat()}.",
+            pay_date=pay_date.isoformat(),
+            jurisdiction=jurisdiction,
+        )
+    if (run.rule_pack_id or "").strip() and not is_payable_pack(run.rule_pack_id):
+        _refuse_withheld(
+            action,
+            f"rule pack '{run.rule_pack_id}' is a demo/skeleton pack "
+            "and can never pay.",
+            rule_pack_id=run.rule_pack_id,
+            jurisdiction=jurisdiction,
+        )
+    if pay_date is not None:
+        from app.rules.resolver import resolve_rule_pack
+
+        resolution = resolve_rule_pack(jurisdiction, pay_date)
+        if not resolution.is_verified:
+            details = resolution.details()
+            raise validation(
+                "rule_pack_not_verified",
+                "Payment requires a run calculated from a verified pack in "
+                "force on the pay date; " + _refusal_message(resolution),
+                **details,
+            )
+    elif not is_payable_pack(run.rule_pack_id):
+        raise validation(
+            "rule_pack_not_verified",
+            "Payment requires a run calculated from the verified in-standard "
+            f"pack; this run names '{run.rule_pack_id or 'no pack'}'. "
+            "Nothing was paid.",
+            rule_pack_id=run.rule_pack_id,
+            jurisdiction=jurisdiction,
+        )
+
+
 @router.post("/runs/{run_id}/approve", response_model=PayRunOut, operation_id="payrollApproveRun")
 def approve_run(run_id: int, db: Session = Depends(get_db), u: User = Depends(require_roles(*ADMIN_ROLES))):
-    """Approve a processed pay run for finalisation."""
+    """Approve a processed pay run for finalisation.
+
+    Maker-checker: the approver must be a second person, different from the
+    operator who processed the run — self-approve is 403/422. Withheld
+    periods and demo/skeleton packs are refused with 409 `pay_withheld`.
+    """
     run = db.query(PayRun).filter(PayRun.id == run_id).first()
     if not run:
         raise not_found(f"Pay run {run_id}")
+    _honesty_gate(db, run, u, "approve")
     _assert_transition(run, "Approved")
     slip_count = db.query(PaySlip).filter(PaySlip.pay_run_id == run.id).count()
     if not slip_count:
@@ -420,10 +601,15 @@ def approve_run(run_id: int, db: Session = Depends(get_db), u: User = Depends(re
 
 @router.post("/runs/{run_id}/finalize", response_model=PayRunOut, operation_id="payrollCreatePayrollrunsfinalize")
 def finalize_run(run_id: int, db: Session = Depends(get_db), u: User = Depends(require_roles(*ADMIN_ROLES))):
-    """Lock an approved pay run. Payslips become read-only afterwards."""
+    """Lock an approved pay run. Payslips become read-only afterwards.
+
+    Finalize is blocked until the run is approved, and withheld periods /
+    demo-skeleton packs are refused with 409 `pay_withheld`.
+    """
     run = db.query(PayRun).filter(PayRun.id == run_id).first()
     if not run:
         raise not_found(f"Pay run {run_id}")
+    _honesty_gate(db, run, u, "finalize")
     _assert_transition(run, "Finalized")
     run.status = "Finalized"
     run.finalized_by = u.id
@@ -443,6 +629,24 @@ def finalize_run(run_id: int, db: Session = Depends(get_db), u: User = Depends(r
     )
     db.commit()
     return run
+
+
+def _require_payroll_run_type(run: PayRun) -> None:
+    """Refuse the bank file for a run that is not a payroll run (G5).
+
+    ``PayRun.run_type`` names the pipeline kind (regular | off_cycle |
+    adjustment | reversal); every one of those is payroll. A run carrying
+    any other type is not payroll, so minting a bank file for it is
+    refused with 422. Missing reads as ``regular`` (expand-only column).
+    """
+    effective = (run.run_type or "regular").strip().lower()
+    if effective not in RUN_TYPES:
+        raise validation(
+            "invalid_run_type",
+            "Payment file is only available for payroll runs; "
+            f"this run has run_type {run.run_type!r}.",
+            run_type=run.run_type,
+        )
 
 
 @router.post("/runs/{run_id}/payment-file", operation_id="payrollGetPaymentFile")
@@ -470,13 +674,22 @@ def payment_file(
     run = db.query(PayRun).filter(PayRun.id == run_id).first()
     if not run:
         raise not_found(f"Pay run {run_id}")
-    if run.status != "Approved":
+    # Withheld periods and demo/skeleton packs are refused first (409),
+    # whatever the state: no FY26-27 or demo payment proceeds at all.
+    _honesty_gate(db, run, u, "payment-file")
+    _require_verified_fy2526(db, run, "payment-file")
+    # G1/G5: the bank file is a payment; it is available only for finalized
+    # Payroll runs. Approved-but-not-finalized runs are refused, as are
+    # unverified runs (422 above).
+    if run.status not in ("Finalized", "Paid"):
         raise validation(
             "invalid_state_transition",
-            f"Payment file is only available for approved runs; run is {run.status}",
+            f"Payment file is only available for finalized runs; run is {run.status}",
             from_state=run.status,
-            to_state="Approved",
+            to_state="Finalized",
         )
+    # G5 Payroll-only: a non-payroll run_type never mints a bank file (422).
+    _require_payroll_run_type(run)
 
     slips = (
         db.query(PaySlip)
@@ -496,6 +709,15 @@ def payment_file(
     _fmt_raw = (format or "").strip().lower() if format else None
     if _fmt_raw is None:
         _fmt_raw = "neft" if (run.jurisdiction or "").strip().upper() == "IN" else "nacha"
+    # Payroll-only formats: an unknown format never silently becomes NACHA —
+    # a non-payroll file kind is refused with 422 before any bytes are minted.
+    if _fmt_raw not in ("nacha", "neft", "rtgs"):
+        raise validation(
+            "invalid_payment_format",
+            "Payment file format must be one of nacha, neft or rtgs; "
+            f"got {format!r}.",
+            format=format,
+        )
     # Normalize rtgs as neft (same India wire)
     if _fmt_raw == "rtgs":
         _fmt_raw = "neft"
@@ -609,6 +831,14 @@ def payment_file(
         filename = f"payroll_run_{run_id}_payment.txt"
         import hashlib as _hashlib2
         _payment_hash = _hashlib2.sha256(content.encode("utf-8")).hexdigest()
+    # G5: every bank download is audit-logged. The row names the run, the
+    # format and the totals — never a bank account number (PII masked: only
+    # the file itself carries full numbers, because the bank needs them).
+    record_audit(
+        db, u, "download_payment_file", "PayRun", run.id,
+        details=f"format={_fmt_raw} slips={len(slips)} total_net={total_net} {currency}",
+    )
+    db.commit()
     return Response(
         content=content,
         media_type="text/plain",
@@ -645,6 +875,9 @@ def process_run(
         run = db.query(PayRun).filter(PayRun.id == run_id).first()
         if not run:
             raise not_found(f"Pay run {run_id}")
+        # Withheld periods and demo/skeleton packs never calculate (409);
+        # anything else still needs its verified pack (422 below).
+        _honesty_gate(db, run, u, "process", audit_refusal=not dry_run)
 
         if guard.replayed:
             # Already done by the original call; no second calculation.
@@ -780,9 +1013,35 @@ def get_fnf(
         nd = Decimal("0")
     try:
         settlement = calculate_fnf(db, run_id, employee_id, notice_days=nd)
-        return settlement_to_dict(settlement)
+        data = settlement_to_dict(settlement)
     except ValueError as e:
         raise not_found(str(e))
+    # Wave-6 G2/criterion 6: gratuity is not calculated and not payable
+    # through payroll. Whatever the calculator produced is excluded from the
+    # payable totals and surfaced as `not_calculated` with an explanatory
+    # label — no gratuity payout path exists.
+    from decimal import Decimal as _Decimal
+    from app.rules.money import money as _money
+
+    try:
+        _gratuity = _Decimal(str(data.get("gratuity_payable") or "0"))
+    except Exception:
+        _gratuity = _Decimal("0")
+    data["gratuity_payable"] = "0.00"
+    data["gratuity_eligible"] = False
+    data["gratuity"] = "not_calculated"
+    try:
+        data["gross_settlement"] = str(_money(_Decimal(str(data.get("gross_settlement") or "0")) - _gratuity))
+        data["net_settlement"] = str(_money(_Decimal(str(data.get("net_settlement") or "0")) - _gratuity))
+    except Exception:
+        pass
+    notes = data.get("notes") or []
+    notes.append(
+        "Gratuity is not calculated or payable through payroll (Tier-1 "
+        "honesty gate G2): shown as not_calculated and excluded from payable totals."
+    )
+    data["notes"] = notes
+    return data
 
 
 # --- Reconciliation --------------------------------------------------------- #
@@ -1016,6 +1275,18 @@ def _approved_inputs(
         )
         .all()
     )
+    unapproved_entries = (
+        db.query(TimeEntry)
+        .filter(
+            TimeEntry.employee_id == employee_id,
+            TimeEntry.work_date >= start,
+            TimeEntry.work_date <= end,
+            TimeEntry.status != "Approved",
+        )
+        .order_by(TimeEntry.work_date.asc())
+        .limit(50)
+        .all()
+    )
     pending = (
         db.query(TimeEntry)
         .filter(
@@ -1036,6 +1307,20 @@ def _approved_inputs(
             LeaveRequest.start_date <= end,
             LeaveRequest.end_date >= start,
         )
+        .all()
+    )
+    # Provisional leave is never paid: every overlapping request that is not
+    # approved is listed so the operator sees what was excluded and why.
+    excluded_leave = (
+        db.query(LeaveRequest)
+        .filter(
+            LeaveRequest.employee_id == employee_id,
+            LeaveRequest.status != "Approved",
+            LeaveRequest.start_date <= end,
+            LeaveRequest.end_date >= start,
+        )
+        .order_by(LeaveRequest.start_date.asc())
+        .limit(50)
         .all()
     )
 
@@ -1069,6 +1354,24 @@ def _approved_inputs(
         "approved_leave_requests": len(requests),
         "paid_leave_days": float(paid_days.quantize(Decimal("0.01"))),
         "unpaid_leave_days": float(unpaid_days.quantize(Decimal("0.01"))),
+        # Criterion 1: everything consumed was approved; everything else is
+        # named here with its reason, never silently dropped or paid.
+        "not_included": [
+            {
+                "type": "time_entry",
+                "id": entry.id,
+                "reason": f"time_entry_not_approved (status {entry.status!r} on {entry.work_date.isoformat()})",
+            }
+            for entry in unapproved_entries
+        ]
+        + [
+            {
+                "type": "leave_request",
+                "id": req.id,
+                "reason": f"leave_not_approved (status {req.status!r} {req.start_date.isoformat()}..{req.end_date.isoformat()})",
+            }
+            for req in excluded_leave
+        ],
     }
 
 
@@ -1428,9 +1731,23 @@ def get_payslip_pdf(
     slip = db.query(PaySlip).filter(PaySlip.id == slip_id).first()
     if not slip:
         raise not_found(f"Payslip {slip_id}")
-    ensure_can_view_employee(db, u, slip.employee_id)
+    # Criterion 3: own-payslip only. Any other employee id is 403 (not 404,
+    # so the id cannot be used as an oracle), with no data leaked.
+    ensure_can_view_employee_or_403(db, u, slip.employee_id)
 
     run = db.query(PayRun).filter(PayRun.id == slip.pay_run_id).first()
+    if run is None:
+        raise not_found(f"Pay run {slip.pay_run_id}")
+    # Criterion 3: a payslip of a run that was never finalized is not
+    # downloadable — 422, no leak. Withheld periods/packs are 409.
+    _honesty_gate(db, run, u, "payslip-download")
+    if run.status not in ("Finalized", "Paid"):
+        raise validation(
+            "payslip_not_finalized",
+            f"Payslip {slip_id} is not downloadable: pay run {run.id} is '{run.status}', not finalized.",
+            from_state=run.status,
+            to_state="Finalized",
+        )
     period = None
     if run:
         period = db.query(PayrollPeriod).filter(PayrollPeriod.id == run.period_id).first()

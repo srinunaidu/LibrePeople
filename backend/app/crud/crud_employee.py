@@ -1,4 +1,6 @@
+from sqlalchemy import func
 from sqlalchemy.orm import Session
+from app.core.tenancy import tenant_column_criterion, tenant_id_for
 from app.models.employee import Employee
 from app.schemas.employee import EmployeeCreate, EmployeeUpdate
 
@@ -9,6 +11,61 @@ def get_employee(db: Session, employee_id: int) -> Employee | None:
 
 def get_employee_by_code(db: Session, employee_code: str) -> Employee | None:
     return db.query(Employee).filter(Employee.employee_id == employee_code).first()
+
+
+def find_employee_conflict(
+    db: Session,
+    *,
+    employee_code: str | None = None,
+    email: str | None = None,
+    exclude_id: int | None = None,
+) -> tuple[str, Employee] | None:
+    """Tenant-scoped, case-insensitive duplicate lookup (Wave3 dup-409).
+
+    Returns ``(field, row)`` for the first collision of ``employee_code``
+    (the ``employee_id`` natural key) or ``email`` within the current
+    tenant, or ``None`` when neither collides. Comparison is
+    case-insensitive, so ``Foo@x.com`` collides with ``foo@X.com``. The
+    tenant scope mirrors :func:`app.core.visibility.apply_visibility`: when
+    no tenant is resolved (legacy tests, backfill rows) no tenant filter is
+    applied. ``exclude_id`` skips one row, for the update path checking an
+    employee against everyone else.
+    """
+    tenant_id = tenant_id_for(db)
+
+    def _scoped(query):
+        if tenant_id is not None:
+            query = query.filter(
+                tenant_column_criterion(Employee.tenant_id, tenant_id)
+            )
+        if exclude_id is not None:
+            query = query.filter(Employee.id != exclude_id)
+        return query
+
+    if employee_code and employee_code.strip():
+        row = (
+            _scoped(
+                db.query(Employee).filter(
+                    func.lower(Employee.employee_id)
+                    == employee_code.strip().lower()
+                )
+            )
+            .first()
+        )
+        if row is not None:
+            return ("employee_id", row)
+    if email and email.strip():
+        row = (
+            _scoped(
+                db.query(Employee).filter(
+                    func.lower(Employee.email) == email.strip().lower()
+                )
+            )
+            .first()
+        )
+        if row is not None:
+            return ("email", row)
+    return None
 
 
 def get_employees(db: Session, skip: int = 0, limit: int = 100) -> list[Employee]:

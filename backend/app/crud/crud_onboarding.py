@@ -28,11 +28,31 @@ def create_task(db: Session, task_in: OnboardingTaskCreate) -> OnboardingTask:
 
 
 def update_task(
-    db: Session, db_obj: OnboardingTask, task_in: OnboardingTaskUpdate
+    db: Session, db_obj: OnboardingTask, task_in: OnboardingTaskUpdate,
+    actor: str | None = None,
 ) -> OnboardingTask:
+    """Apply an edit; completion is a concrete boolean with actor + time.
+
+    The ``status`` string drives the boolean: marking a task Completed
+    sets ``is_completed`` and records who did it and when (UTC). Moving a
+    task back out of Completed clears the boolean and the record, so a
+    reopened task is never reported as done with a stale actor.
+    """
+    from datetime import datetime, timezone
+
     update_data = task_in.model_dump(exclude_unset=True)
     for field, value in update_data.items():
         setattr(db_obj, field, value)
+    if "status" in update_data:
+        if db_obj.status == "Completed":
+            db_obj.is_completed = True
+            db_obj.completed_at = datetime.now(timezone.utc)
+            if actor is not None:
+                db_obj.completed_by = actor
+        else:
+            db_obj.is_completed = False
+            db_obj.completed_by = None
+            db_obj.completed_at = None
     db.add(db_obj)
     db.commit()
     db.refresh(db_obj)
@@ -108,14 +128,22 @@ def apply_default_checklist(
     checklist and the employee it belongs to land in the same transaction.
     A checklist without its employee, or an employee without its checklist,
     is a partial hire.
+
+    Every task is concrete: a non-empty title and ``is_completed=False``.
+    Completion (the boolean flip plus actor and timestamp) happens only in
+    :func:`update_task`, never here.
     """
     created = []
     for item in DEFAULT_ONBOARDING_TASKS:
+        title = (item.get("title") or "").strip()
+        if not title:
+            raise ValueError("default onboarding tasks must carry a non-empty title")
         task = OnboardingTask(
             employee_id=employee_id,
-            title=item["title"],
+            title=title,
             category=item["category"],
             status="Pending",
+            is_completed=False,
         )
         db.add(task)
         created.append(task)

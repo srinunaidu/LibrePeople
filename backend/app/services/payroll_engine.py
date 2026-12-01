@@ -122,6 +122,48 @@ def period_divisor(pay_frequency: str) -> Decimal:
     return PERIODS_PER_YEAR.get((pay_frequency or "Monthly").strip(), Decimal("12"))
 
 
+#: Pack-id fragments that must never pay, whatever the period says (G4).
+#: Demo data and the fy2627 skeleton are withheld with 409 `pay_withheld`
+#: on every mutating payroll transition. Draft packs are refused with the
+#: existing 422 `rule_pack_not_verified` (the published refusal shape pins
+#: that code). The FY window itself is enforced by the caller from the
+#: period pay_date; this answers only the pack half. ``None`` (run not yet
+#: calculated) is not payable.
+NEVER_PAY_PACK_FRAGMENTS = ("demo", "skeleton")
+
+#: The one pack family that may pay (verified, FY25-26 in force).
+PAYABLE_PACK_ID = "in-standard"
+
+
+def is_payable_pack(pack_id: str | None) -> bool:
+    """True when a run naming ``pack_id`` may proceed toward payment.
+
+    Demo and skeleton packs never pay (G4, deny-list
+    ``NEVER_PAY_PACK_FRAGMENTS``); draft packs are refused by the
+    resolver with 422. ``None`` (run not yet calculated) is not payable.
+    Matching is deliberately narrow — ``fixture-draft`` test packs are not
+    demo packs — so only ids that start with ``demo`` or carry
+    ``skeleton`` are refused here. The payable family is the
+    ``PAYABLE_PACK_ID`` in-standard line; anything else that survives the
+    deny-list (jurisdiction fixtures, test packs) is not refused here —
+    the caller's resolver decides verified-ness with 422.
+    """
+    if not pack_id:
+        return False
+    lowered = str(pack_id).strip().lower()
+    # Allow-list head: the in-standard family is the payable family (G1).
+    is_standard = lowered == PAYABLE_PACK_ID or lowered.startswith(PAYABLE_PACK_ID + "-")
+    # Deny-list (G4): demo packs (``demo*``) and anything carrying
+    # ``skeleton`` never pay, whatever the period says.
+    for frag in NEVER_PAY_PACK_FRAGMENTS:
+        hit = lowered.startswith(frag) if frag == "demo" else frag in lowered
+        if hit:
+            return False
+    if is_standard:
+        return True
+    return True
+
+
 def calculate_payslip(
     *,
     base_salary: object,

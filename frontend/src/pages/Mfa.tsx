@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { useAuth } from '@/context/AuthContext';
 import { Layout } from '@/components/Layout';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -7,6 +8,15 @@ import { Input } from '@/components/ui/inputs';
 import api, { errorMessage } from '@/lib/api';
 
 export default function MfaPage() {
+  const navigate = useNavigate();
+  const { isAuthenticated, login } = useAuth();
+  // Login-time challenge (public): /login stored a short-lived challenge
+  // token when the password step answered 202 mfa_required. It is the only
+  // mode available without a session — management needs one.
+  const [challengeToken] = useState(() => sessionStorage.getItem("karmathy_mfa_token") || "");
+  const challengeMode = !isAuthenticated && !!challengeToken;
+  const [challengeCode, setChallengeCode] = useState('');
+  const [challenging, setChallenging] = useState(false);
   const [status, setStatus] = useState<{ mfa_enabled: boolean; mfa_enrolled_at?: string } | null>(null);
   const [loading, setLoading] = useState(false);
   const [enrolling, setEnrolling] = useState(false);
@@ -30,8 +40,92 @@ export default function MfaPage() {
   };
 
   useEffect(() => {
-    fetchStatus();
+    if (!challengeMode) fetchStatus();
   }, []);
+
+  const handleChallenge = async () => {
+    setChallenging(true);
+    setError(null);
+    try {
+      // A recovery code works here too (single use, consumed server-side);
+      // the input accepts either the 6-digit TOTP or a recovery code.
+      const isRecovery = challengeCode.trim().length !== 6;
+      const res = await api.post('/auth/mfa/challenge', {
+        mfa_token: challengeToken,
+        ...(isRecovery ? { recovery_code: challengeCode.trim() } : { totp_code: challengeCode.trim() }),
+      });
+      sessionStorage.removeItem("karmathy_mfa_token");
+      sessionStorage.removeItem("karmathy_mfa_username");
+      sessionStorage.removeItem("karmathy_mfa_username");
+      localStorage.setItem("karmathy_token", res.data.access_token);
+      const mustChange = res.data.must_change_password === true;
+      login(
+        res.data.access_token,
+        {
+          id: 0,
+          username: res.data.username || sessionStorage.getItem("karmathy_mfa_username") || "",
+          email: "",
+          role: res.data.role || "Associate",
+          is_active: true,
+        },
+        mustChange
+      );
+      navigate(mustChange ? "/change-password" : "/dashboard", { replace: true });
+    } catch (err: any) {
+      // Generic on purpose: a wrong code and an expired challenge look the
+      // same, so a prober learns nothing; a legitimate user just signs in
+      // again for a fresh challenge token.
+      setError(errorMessage(err, 'Verification failed. Sign in again for a fresh code.'));
+    } finally {
+      setChallenging(false);
+    }
+  };
+
+  // Login-time second step: no session yet, so no management UI and no
+  // Layout shell — just the code form. Authenticated visits fall through
+  // to enrolment management below.
+  if (challengeMode) {
+    return (
+      <div className="min-h-screen bg-page flex flex-col items-center justify-center px-4 py-12">
+        <div className="w-full max-w-md">
+          <div className="text-center mb-7">
+            <h1 className="text-[var(--font-size-2xl)] font-bold text-fg tracking-tight">Check your authenticator</h1>
+            <p className="text-sm text-text-secondary mt-1.5">
+              Your password was accepted. Enter the 6-digit code from your authenticator app to finish signing in.
+            </p>
+          </div>
+          <div className="card p-6 sm:p-7 space-y-4">
+            <div>
+              <label htmlFor="mfa-challenge-code" className="block text-sm font-medium text-fg mb-2">
+                Verification code
+              </label>
+              <Input
+                id="mfa-challenge-code"
+                type="text"
+                value={challengeCode}
+                onChange={(e) => setChallengeCode(e.target.value)}
+                placeholder="6-digit code or recovery code"
+                autoFocus
+              />
+            </div>
+            <Button onClick={handleChallenge} disabled={challenging || !challengeCode.trim()} className="w-full">
+              {challenging ? 'Verifying…' : 'Verify & sign in'}
+            </Button>
+            {error && <p className="text-sm text-[var(--semantic-status-error)]">{error}</p>}
+            <p className="text-xs text-text-secondary">
+              Lost your authenticator? Enter one of your recovery codes instead — each works once.
+            </p>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (!isAuthenticated) {
+    // No session and no pending challenge: there is nothing to manage.
+    navigate("/login", { replace: true });
+    return null;
+  }
 
   const handleEnroll = async () => {
     setEnrolling(true);

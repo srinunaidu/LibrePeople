@@ -247,6 +247,15 @@ for entity in CORE_ENTITIES:
           body.status_code == 200 and not body.json().get("unknown_headers"),
           body.text[:200])
 
+# Wave3: the employee template alias serves the canonical employee bytes.
+alias = client.get("/api/v1/import-export/employee-template.csv", headers=AUTH)
+canonical = client.get("/api/v1/import-export/template/employees", headers=AUTH)
+check("the employee template alias downloads", alias.status_code == 200,
+      f"got {alias.status_code}")
+check("the alias serves the canonical employee template",
+      alias.status_code == 200 and alias.content == canonical.content,
+      f"alias={alias.status_code} canonical={canonical.status_code}")
+
 # --------------------------------------------------------------------------
 print()
 print("=" * 68)

@@ -33,7 +33,7 @@ export function ProtectedRoute({
     const userRole = user?.role
     if (!userRole || !roles.includes(userRole)) {
       return (
-        <div className="mk-card p-6 text-center">
+        <div className="card p-6 text-center">
           <h2 className="text-fg font-semibold mb-2">403 — Forbidden</h2>
           <p className="text-fg-muted mb-4">
             Your role ({userRole ?? "unknown"}) is not authorised to access this page.

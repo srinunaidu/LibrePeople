@@ -355,7 +355,16 @@ def download_document(
 
     LP-DOC-002: when the key belongs to an employee document, the download
     is recorded in the document's access log — who read what, and when.
+
+    Wave7 (criterion 6): ownership-checked. A key that belongs to an
+    employee document may be downloaded by the document owner's account or
+    by a role with HR visibility over that employee; any other
+    authenticated account gets 403 (not 404, not bytes). Keys that belong
+    to no employee document keep the previous behaviour (any active
+    account). Anonymous callers never reach here (401 from the
+    dependency), and keys that resolve to nothing are 404 below.
     """
+    from app.core.visibility import ensure_can_view_employee_or_403
     from app.models.core_hr import DocumentAccessLog, EmployeeDocument
 
     candidate = _document_path(path)
@@ -363,6 +372,7 @@ def download_document(
         raise HTTPException(status_code=404, detail="File not found")
     doc = db.query(EmployeeDocument).filter(EmployeeDocument.storage_key == path).first()
     if doc is not None:
+        ensure_can_view_employee_or_403(db, _user, doc.employee_id)
         db.add(DocumentAccessLog(document_id=doc.id, accessed_by=_user.username))
         db.commit()
     return FileResponse(

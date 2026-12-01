@@ -32,6 +32,17 @@ class BackupStatus(BaseModel):
     schedule: str = "manual"
     last_success_at: datetime | None = None
     stale: bool | None = None
+    # Last proven restore drill (wave7, criterion 8): null when no drill
+    # has been recorded. Never a settings dump — only at/target/result.
+    last_drill: "LastDrill | None" = None
+
+
+class LastDrill(BaseModel):
+    """One proven restore drill: when, into what, with what result."""
+
+    at: datetime | None = None
+    target: str | None = None
+    result: str | None = None
 
 
 class OperationalWarning(BaseModel):

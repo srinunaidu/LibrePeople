@@ -218,3 +218,43 @@ class LeaveRequestOut(BaseModel):
 
     class Config:
         from_attributes = True
+
+
+class LeaveDecisionIn(BaseModel):
+    """Body for approve/reject. A note is required to reject."""
+
+    note: Optional[str] = None
+
+
+class ManualGrantCreate(BaseModel):
+    """A manual entitlement grant: a ledger copy flagged as manual (FN-10).
+
+    This is the only grant path in this tier — no accrual job or scheduler
+    is added. The grant is an ``ADJUSTMENT`` row with reference type
+    ``manual_grant`` so it is distinguishable from policy accruals.
+    """
+
+    employee_id: int
+    leave_type_id: int
+    entitlement_year: int
+    days: float
+    description: Optional[str] = None
+
+
+class ManualGrantOut(BaseModel):
+    id: int
+    balance_id: int
+    employee_id: int
+    leave_type_id: int
+    entitlement_year: int
+    entry_type: str
+    signed_days: float
+    reference_type: Optional[str] = None
+    reference_id: Optional[int] = None
+    description: Optional[str] = None
+    created_at: Optional[datetime] = None
+    running_balance: float
+    source: str
+
+    class Config:
+        from_attributes = True

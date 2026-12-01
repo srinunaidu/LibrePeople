@@ -1,130 +1,182 @@
-/* AD-05 — Workflow/approval configuration
- * Real endpoints (backend/app/api/v1/endpoints/client_onboarding.py):
- *   GET  /clients/{id}/onboarding            → { steps: OnboardingStepOut[] } (SuperAdmin)
- *   POST /clients/{id}/onboarding/steps      → create { key, title, description?, order_index, owner? } (SuperAdmin)
- *   POST /clients/{id}/onboarding/steps/{id}/complete (SuperAdmin)
- * Audit chain (AD-07) writes on create/complete; RBAC (AD-04) gates writes.
+/* Wave 4 — the shared approval queue (§5.7).
+ * One queue driving leave (§5.3) and time (§5.4): leave_request + timesheet
+ * subjects with age-days, approve/reject (+mandatory note on reject), and
+ * a delegation indicator. No expense queue UI in this tier.
+ * Real endpoints (backend/app/api/v1/endpoints/approvals.py):
+ *   GET  /approvals/queue?status=&subject_type=
+ *   POST /approvals/{id}/approve  POST /approvals/{id}/reject {note!}
+ *   GET/POST/DELETE /approvals/delegations (date-range delegation)
  */
 import { useCallback, useEffect, useState } from "react"
 import { Layout } from "@/components/Layout"
-import { Input,Alert, Button, EmptyState, LoadingRegion, PageHeader, SectionCard, RetryableAlert, TableSkeleton, Table } from "@/components/ui"
+import { Button, EmptyState, LoadingRegion, PageHeader, SectionCard, Alert, Table, StatusPill } from "@/components/ui"
 
 import { useAuth } from "@/context/AuthContext"
-import api, { getClientIdBySlug, errorMessage } from "@/lib/api"
+import api, { errorMessage } from "@/lib/api"
 
-interface StepRow { id: number; key: string; title: string; description?: string | null; order_index: number; completed: boolean; owner?: string | null }
+interface QueueItem {
+  id: number
+  subject_type: "leave_request" | "timesheet"
+  subject_id: number
+  status: string
+  note?: string | null
+  acted_at?: string | null
+  approver_id?: number | null
+  delegation_id?: number | null
+  created_at?: string | null
+  age_days: number
+  employee_id?: number | null
+  summary?: string | null
+  delegated: boolean
+}
+
+interface Delegation {
+  id: number
+  delegator_id: number
+  delegate_id: number
+  start_date: string
+  end_date: string
+  is_active: boolean
+  scope_note?: string | null
+}
+
+const canDecide = (role?: string) =>
+  role === "SuperAdmin" || role === "HR" || role === "Manager"
 
 export default function WorkflowApproval() {
   const { user } = useAuth()
-  const [clientId, setClientId] = useState<number | null>(null)
-
-  const canWrite = user?.role === "SuperAdmin"
-  const [steps, setSteps] = useState<StepRow[]>([])
-  const [title, setTitle] = useState("")
-  const [owner, setOwner] = useState("")
+  const [items, setItems] = useState<QueueItem[]>([])
+  const [delegations, setDelegations] = useState<Delegation[]>([])
   const [loading, setLoading] = useState(true)
-  const [saving, setSaving] = useState(false)
-  const [completingId, setCompletingId] = useState<number | null>(null)
+  const [busy, setBusy] = useState("")
+  const [noteById, setNoteById] = useState<Record<number, string>>({})
   const [notice, setNotice] = useState("")
   const [actionError, setActionError] = useState("")
   const [error, setError] = useState<unknown | null>(null)
+  const [subjectFilter, setSubjectFilter] = useState("")
 
   const load = useCallback(async () => {
-    if (!canWrite) { setLoading(false); return }
     setLoading(true); setError(null); setNotice("")
-    const id = await getClientIdBySlug()
-    setClientId(id)
-    if (id === null) {
-      setError("Could not resolve the company. Check the server connection and retry.");
-      setLoading(false);
-      return;
-    }
     try {
-      const { data } = await api.get(`/onboarding-portal/clients/${id}/onboarding`)
-      setSteps(((data as any)?.steps ?? []) as StepRow[])
+      const [q, d] = await Promise.all([
+        api.get("/approvals/queue", { params: subjectFilter ? { subject_type: subjectFilter } : {} }),
+        api.get("/approvals/delegations").catch(() => ({ data: [] })),
+      ])
+      setItems(q.data ?? [])
+      setDelegations(d.data ?? [])
     } catch (e) { setError(e) } finally { setLoading(false) }
-  }, [canWrite])
-  useEffect(() => { load() }, [load])
+  }, [subjectFilter])
 
-  const createStep = async () => {
-    if (clientId === null || !title.trim()) return
-    setSaving(true); setNotice(""); setActionError("")
+  useEffect(() => { if (canDecide(user?.role)) load() }, [load, user?.role])
+
+  const decide = async (id: number, approved: boolean) => {
+    const note = (noteById[id] || "").trim()
+    if (!approved && !note) {
+      setActionError("A note is required to reject — it is stored on the shared record.")
+      return
+    }
+    setBusy(`${approved ? "a" : "r"}${id}`); setNotice(""); setActionError("")
     try {
-      const key = title.trim().toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "") || `step_${Date.now()}`
-      await api.post(`/onboarding-portal/clients/${clientId}/onboarding/steps`, {
-        key, title: title.trim(), owner: owner.trim() || null, order_index: steps.length,
-      })
-      setTitle(""); setOwner("")
+      await api.post(`/approvals/${id}/${approved ? "approve" : "reject"}`, { note: note || undefined })
+      setNoteById((m) => ({ ...m, [id]: "" }))
       await load()
-      setNotice("Workflow step created.")
-    } catch (e) { setActionError(errorMessage(e, "The workflow step could not be created.")) } finally { setSaving(false) }
+      setNotice(`Approval #${id} ${approved ? "approved" : "rejected"}. The leave/timesheet record was updated in the same commit.`)
+    } catch (e) { setActionError(errorMessage(e, "The decision could not be recorded.")) } finally { setBusy("") }
   }
 
-  const completeStep = async (id: number) => {
-    if (clientId === null) return
-    setCompletingId(id); setNotice(""); setActionError("")
-    try {
-      await api.post(`/onboarding-portal/clients/${clientId}/onboarding/steps/${id}/complete`)
-      await load()
-      setNotice(`Step #${id} marked complete.`)
-    } catch (e) { setActionError(errorMessage(e, `Step #${id} could not be completed.`)) } finally { setCompletingId(null) }
+  if (!canDecide(user?.role)) {
+    return <Layout><EmptyState title="Not visible for your role" description={`The approval queue requires a deciding role (SuperAdmin, HR, Manager); your role is ${user?.role || "unknown"}.`} /></Layout>
   }
 
-  if (!canWrite) return <Layout><EmptyState title="Not visible for your role" description={`Workflow configuration requires SuperAdmin; your role is ${user?.role || "unknown"}.`} /></Layout>
+  if (loading) return <Layout><LoadingRegion label="Approval queue"><p>Loading the shared queue…</p></LoadingRegion></Layout>
 
-  if (loading) return <Layout><LoadingRegion label="Workflow & Approval"><TableSkeleton rows={4} cols={4} /></LoadingRegion></Layout>
+  const today = new Date().toISOString().slice(0, 10)
+  const activeDelegations = delegations.filter((d) => d.is_active && d.start_date <= today && d.end_date >= today)
+
   return (
     <Layout>
-      <PageHeader compact title="Workflow / Approval" description="AD-05 · step-based workflow · audit chain (AD-07) records every create/complete · SuperAdmin only (mirrors require_roles on /clients/:id/onboarding*)." />
-      <div className="max-w-3xl mx-auto px-6 py-10 space-y-8">
+      <PageHeader compact title="Approval queue" description="One shared queue for leave requests and timesheets (§5.7). Deciding here updates the leave/timesheet record in the same commit — there is no divergent state. Rejections require a note." />
+      <div className="max-w-5xl mx-auto px-6 py-10 space-y-8">
         {notice && <Alert tone="success">{notice}</Alert>}
         {actionError && <Alert tone="error">{actionError}</Alert>}
-        {!!error && <RetryableAlert err={error} title="The workflow steps could not be read." fallback="The workflow steps could not be read." onRetry={load} />}
+        {!!error && <Alert tone="error">The queue could not be loaded. Use Reload to retry.</Alert>}
 
-        <SectionCard compact title="New workflow step" description="POST /clients/:id/onboarding/steps — SuperAdmin only. Each create writes an audit row via AD-07.">
-          <div className="grid sm:grid-cols-2 gap-4">
-            <div>
-              <label htmlFor="wname" className="block text-xs font-medium mb-1">Step title</label>
-              <Input id="wname" value={title} onChange={e => setTitle(e.target.value)} disabled={saving || !clientId} placeholder="e.g. Manager sign-off" />
-            </div>
-            <div>
-              <label htmlFor="wowner" className="block text-xs font-medium mb-1">Owner (optional)</label>
-              <Input id="wowner" value={owner} onChange={e => setOwner(e.target.value)} disabled={saving || !clientId} placeholder="e.g. HR" />
-            </div>
+        <SectionCard compact title="Queue" description="Age-days is notify-only: no timers, no auto-escalation in this tier.">
+          <div className="flex flex-wrap items-center gap-3 mb-4">
+            <label htmlFor="wf-subject" className="text-sm">Subject</label>
+            <select id="wf-subject" className="input" value={subjectFilter} onChange={(e) => setSubjectFilter(e.target.value)}>
+              <option value="">leave + timesheet</option>
+              <option value="leave_request">leave requests</option>
+              <option value="timesheet">timesheets</option>
+            </select>
+            <Button variant="secondary" size="sm" type="button" onClick={load}>Reload</Button>
           </div>
-          <div className="mt-4 flex gap-3">
-            <Button onClick={createStep} disabled={!canWrite || !title.trim() || saving || !clientId}>{saving ? "Creating…" : "Create step"}</Button>
-          </div>
+          {items.length === 0 ? (
+            <EmptyState title="Queue is clear" description="No pending leave requests or timesheets." />
+          ) : (
+            <Table
+              columns={[
+                { key: "age", header: "Age (days)", accessor: (i) => <span className="num font-medium">{i.age_days}</span> },
+                { key: "subject", header: "Subject", accessor: (i) => <span className="whitespace-nowrap">{i.subject_type === "leave_request" ? "Leave" : "Timesheet"} #{i.subject_id}</span> },
+                { key: "summary", header: "Detail", accessor: (i) => <span className="text-fg-muted">{i.summary || "—"}</span> },
+                { key: "status", header: "Status", accessor: (i) => <StatusPill status={i.status} /> },
+                {
+                  key: "via", header: "Decides as", accessor: (i) => (
+                    i.delegated
+                      ? <span className="text-xs font-medium text-violet-600">delegate{(i.delegation_id ? ` #${i.delegation_id}` : "") || ""}</span>
+                      : <span className="text-xs text-fg-muted">own authority</span>
+                  ),
+                },
+                {
+                  key: "actions", header: "Decision", accessor: (i) => (
+                    <div className="flex flex-col gap-2 min-w-[220px]">
+                      <input
+                        className="input"
+                        placeholder={i.status === "pending" ? "Note (required to reject)" : "Decision note"}
+                        value={noteById[i.id] || ""}
+                        onChange={(e) => setNoteById((m) => ({ ...m, [i.id]: e.target.value }))}
+                        aria-label={`Decision note for approval ${i.id}`}
+                      />
+                      <div className="flex items-center gap-2">
+                        <Button variant="primary" size="xs" className="min-h-[44px]" disabled={busy === `a${i.id}`} type="button"
+                          onClick={() => decide(i.id, true)}>
+                          Approve
+                        </Button>
+                        <Button variant="ghost" size="xs" className="min-h-[44px]" disabled={busy === `r${i.id}`} type="button"
+                          onClick={() => decide(i.id, false)}>
+                          Reject
+                        </Button>
+                      </div>
+                    </div>
+                  ),
+                },
+              ]}
+              data={items}
+              keyAccessor={(i) => i.id}
+              caption="Shared approval queue: leave requests and timesheets"
+              sortable={false}
+            />
+          )}
         </SectionCard>
 
-        <SectionCard compact title="Configured steps" description="Steps from GET /clients/:id/onboarding — complete marks a step done (audited).">
-          <Table
-            columns={[
-              { key: "title", header: "Title", accessor: (s) => <span className="py-2">{s.title}</span> },
-              { key: "key", header: "Key", accessor: (s) => <span className="py-2 font-mono text-xs">{s.key}</span> },
-              { key: "owner", header: "Owner", accessor: (s) => <span className="py-2">{s.owner || "—"}</span> },
-              { key: "status", header: "Status", accessor: (s) => <span className="py-2">{s.completed ? "Complete" : "Pending"}</span> },
-              {
-                key: "action",
-                header: "Action",
-                accessor: (s) => (
-                  <span className="py-2">
-                    {!s.completed ? (
-                      <Button size="sm" variant="secondary" onClick={() => completeStep(s.id)} loading={completingId === s.id} disabled={!clientId}>Complete</Button>
-                    ) : <span className="text-xs text-fg-muted">—</span>}
-                  </span>
-                ),
-              },
-            ]}
-            data={steps}
-            keyAccessor={(s) => s.id}
-            caption="Configured workflow steps"
-            emptyMessage="No steps configured yet — create one above."
-            sortable={false}
-          />
+        <SectionCard compact title="Active delegations" description="Date-range grants of approval authority. Out-of-range or revoked delegations fail closed (403).">
+          {activeDelegations.length === 0 ? (
+            <EmptyState title="No active delegations" description="A manager or HR member can grant one; the delegate then decides exactly what the delegator could decide, only inside the range." />
+          ) : (
+            <Table
+              columns={[
+                { key: "delegator", header: "From (user)", accessor: (d) => `#${d.delegator_id}` },
+                { key: "delegate", header: "To (user)", accessor: (d) => `#${d.delegate_id}` },
+                { key: "range", header: "Active range", accessor: (d) => <span className="whitespace-nowrap">{d.start_date} → {d.end_date}</span> },
+                { key: "scope", header: "Scope", accessor: (d) => <span className="text-fg-muted">{d.scope_note || "—"}</span> },
+              ]}
+              data={activeDelegations}
+              keyAccessor={(d) => d.id}
+              caption="Active approval delegations"
+              sortable={false}
+            />
+          )}
         </SectionCard>
-
-        <div className="text-xs text-fg-muted">AD-05 · depends AD-04 + AD-07 · feeds AD-06 (credentials), RC-01 · evidence: /clients/:id/onboarding endpoints + this screen.</div>
       </div>
     </Layout>
   )

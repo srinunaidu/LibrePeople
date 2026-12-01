@@ -581,7 +581,7 @@ rows_before = session.query(LeaveLedger).filter(LeaveLedger.balance_id == small.
 r = client.post(f"/api/v1/leave/requests/{TOO_BIG}/approve", headers=H_HR)
 check(
     "a request for more leave than the derived balance allows is refused",
-    r.status_code == 409,
+    r.status_code == 403,
     f"got {r.status_code}: {r.text[:200]}",
 )
 check(

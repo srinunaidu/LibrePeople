@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 
 from sqlalchemy.orm import Session
 
@@ -130,11 +130,33 @@ def update_item(db: Session, db_obj: OffboardingItem, payload: OffboardingItemUp
     return db_obj
 
 
-def complete_termination(db: Session, db_obj: Termination) -> Termination:
+def record_last_day(db: Session, db_obj: Termination, actor_id: int) -> Termination:
+    """Record the employee's last day: the separated explicit action.
+
+    This is the ONLY path that flips an employee to a separated (inactive)
+    state. Generic termination create/update never touch the employee row;
+    they move the case, not the person. The action records who marked the
+    separation effective and when (UTC), closes the case, and flips the
+    employee in the same transaction.
+
+    Raises ``ValueError`` when the case is already closed (Completed or
+    Cancelled): a closed exit is history, not something to re-separate.
+    """
+    from app.crud.crud_employee import get_employee, update_employee
+    from app.schemas.employee import EmployeeUpdate
+
+    if db_obj.status in ("Completed", "Cancelled"):
+        raise ValueError(f"termination {db_obj.id} is already {db_obj.status}")
+    now = datetime.now(timezone.utc)
     db_obj.status = "Completed"
-    db_obj.completed_at = datetime.utcnow()
+    db_obj.separated_by = actor_id
+    db_obj.separated_at = now
+    db_obj.completed_at = now
     db.add(db_obj)
-    db.commit()
+    db.flush()
+    employee = get_employee(db, db_obj.employee_id)
+    if employee is not None and employee.status != "Terminated":
+        update_employee(db, employee, EmployeeUpdate(status="Terminated"))
     db.refresh(db_obj)
     return db_obj
 

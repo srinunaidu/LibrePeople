@@ -44,9 +44,19 @@ import type {
   PaySlipRow,
   PayrollPeriodRow,
 } from "@/types"
-import { fmtDate, fmtDateTime, money, PayrollLinks, PayslipDetail } from "./shared"
+import { fmtDate, fmtDateTime, isWithheld, money, PayrollLinks, PayslipDetail, WithheldBanner } from "./shared"
 
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs"
+
+/** Payment-file card gating (wave-6 G5/criterion 4): the card renders for
+ * Approved, Finalized and Paid runs so it does not vanish after finalize;
+ * the download buttons enable only for Finalized/Paid. An Approved run
+ * shows a finalize-first hint. The server re-gates independently.
+ */
+export function paymentFileAccess(status: string): { visible: boolean; downloadEnabled: boolean } {
+  const visible = status === "Approved" || status === "Finalized" || status === "Paid"
+  return { visible, downloadEnabled: status === "Finalized" || status === "Paid" }
+}
 
 const READ_ROLES = ["SuperAdmin", "HR", "PayrollViewer"]
 const MANAGE_ROLES = ["SuperAdmin", "HR"]
@@ -362,6 +372,7 @@ export default function PayRunDetail() {
       <div className="mb-2">{backLink}</div>
 
       {notice ? <Alert tone="success">{notice}</Alert> : null}
+      {isWithheld(actionError) ? <WithheldBanner detail={errorMessage(actionError, "")} /> : null}
       {actionError ? (
         isPendingVerification(actionError) ? <PendingVerificationAlert /> : <Alert tone="error" title="The server refused the move">{errorMessage(actionError, "The server refused the move.")}</Alert>
       ) : null}
@@ -556,16 +567,20 @@ export default function PayRunDetail() {
         </div>
       </SectionCard>
 
-      {run.status === "Approved" && (
-        <SectionCard compact title="Payment file" description="Export the bank file. IN→NEFT/RTGS (beneficiary_name|account_number|ifsc_code|net|currency|reference|pf_uan with NEFT header), else NACHA. Calls POST /payroll/runs/{id}/payment-file?format=neft|nacha. Only Approved runs; 409 otherwise.">
+      {paymentFileAccess(run.status).visible && (
+        <SectionCard compact title="Payment file" description="Export the bank file. IN→NEFT/RTGS (beneficiary_name|account_number|ifsc_code|net|currency|reference|pf_uan with NEFT header), else NACHA. Calls POST /payroll/runs/{id}/payment-file?format=neft|nacha. Download is Finalized/Paid-only (Finalized-only bank download, audit-logged); 422 otherwise, 409 when the period or pack is withheld.">
           <div className="p-5 flex flex-wrap gap-3">
-            <Button variant="secondary" onClick={() => downloadPaymentFile("nacha")} disabled={run.status !== "Approved"}>
+            <Button variant="secondary" onClick={() => downloadPaymentFile("nacha")} disabled={!paymentFileAccess(run.status).downloadEnabled}>
               Download NACHA file
             </Button>
-            <Button variant="secondary" onClick={() => downloadPaymentFile("neft")} disabled={run.status !== "Approved"}>
+            <Button variant="secondary" onClick={() => downloadPaymentFile("neft")} disabled={!paymentFileAccess(run.status).downloadEnabled}>
               Download NEFT file
             </Button>
-            <span className="text-xs text-text-secondary self-center">Default is {isIN ? "NEFT" : "NACHA"}{isIN && " for IN"}; explicit ?format=neft|nacha overrides. IN auto-selects NEFT when format absent.</span>
+            {run.status === "Approved" ? (
+              <span className="text-xs text-text-secondary self-center" data-testid="finalize-first-hint">Finalize the run first — the bank file downloads only after finalize.</span>
+            ) : (
+              <span className="text-xs text-text-secondary self-center">Default is {isIN ? "NEFT" : "NACHA"}{isIN && " for IN"}; explicit ?format=neft|nacha overrides. IN auto-selects NEFT when format absent.</span>
+            )}
           </div>
         </SectionCard>
       )}
@@ -698,7 +713,7 @@ export default function PayRunDetail() {
       <SectionCard
         compact
         title="F&F Settlement"
-        description="Full & Final settlement — terminated employees only, read-only (GET/POST /payroll/runs/{id}/fnf?employee_id=&notice_days=). Active staff are refused 422 fnf_not_terminated. Gratuity is 0 when tenure <5yr. Renders pending_verification gate; no retry loop."
+        description="Full & Final settlement — terminated employees only, read-only (GET/POST /payroll/runs/{id}/fnf?employee_id=&notice_days=). Active staff are refused 422 fnf_not_terminated. Gratuity is not_calculated and excluded from payable totals (G2). Renders pending_verification gate; no retry loop."
       >
         <div data-testid="fnf-settlement" className="p-5 space-y-4">
           {isINPending && <PendingVerificationAlert />}
@@ -754,7 +769,7 @@ export default function PayRunDetail() {
                 </Button>
               </div>
               <p className="text-xs text-text-secondary">
-                GET <span className="font-mono">/payroll/runs/{run.id}/fnf?employee_id=&notice_days=</span> — POST preview applies <span className="font-mono">notice_days</span> → <span className="font-mono">notice_pay = daily Basic+DA × notice_days</span>. Basic+DA daily = Basic×basic_pct/26 (IN) or Gross/22 fallback; gratuity 0 when tenure &lt;5yr.
+                GET <span className="font-mono">/payroll/runs/{run.id}/fnf?employee_id=&notice_days=</span> — POST preview applies <span className="font-mono">notice_days</span> → <span className="font-mono">notice_pay = daily Basic+DA × notice_days</span>. Basic+DA daily = Basic×basic_pct/26 (IN) or Gross/22 fallback; gratuity is not_calculated and excluded from payable totals (G2).
               </p>
 
               {fnfError && (
@@ -765,7 +780,7 @@ export default function PayRunDetail() {
                 <div className="space-y-4" data-testid="fnf-result">
                   {fnfSettlement.tenure_years !== null && (
                     <p className="text-xs text-warning-text" data-testid="fnf-tenure-banner">
-                      Tenure {fnfSettlement.tenure_years} yrs — gratuity {fnfSettlement.gratuity_eligible ? "eligible (≥5yr)" : "not payable (<5yr)"}
+                      Tenure {fnfSettlement.tenure_years} yrs — gratuity {(fnfSettlement as { gratuity?: string }).gratuity === "not_calculated" ? "not_calculated (never paid through payroll)" : (fnfSettlement.gratuity_eligible ? "eligible (≥5yr)" : "not payable (<5yr)")}
                     </p>
                   )}
                   <dl className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-sm">
@@ -797,7 +812,7 @@ export default function PayRunDetail() {
                     <div>
                       <dt className="text-xs text-text-secondary">Gratuity payable</dt>
                       <dd className="font-medium tabular-nums" data-testid="fnf-gratuity">{money(fnfSettlement.gratuity_payable)}</dd>
-                      <dd className="text-xs text-text-secondary">{fnfSettlement.gratuity_eligible ? "eligible ≥5yr" : "0 — tenure <5yr"}</dd>
+                      <dd className="text-xs text-text-secondary">{(fnfSettlement as { gratuity?: string }).gratuity === "not_calculated" ? "not_calculated — gratuity is not paid through payroll (G2)" : (fnfSettlement.gratuity_eligible ? "eligible ≥5yr" : "0 — tenure <5yr")}</dd>
                     </div>
                     <div>
                       <dt className="text-xs text-text-secondary">LOP recovery</dt>
@@ -831,7 +846,7 @@ export default function PayRunDetail() {
                   </dl>
                   <div className="text-xs text-text-secondary border-t border-border pt-3">
                     <p className="font-semibold text-fg mb-1">How gratuity behaves</p>
-                    <p>Gratuity is 0 when tenure &lt;5 years, &gt;0 when ≥5 years (15/26 × last Basic+DA × years). Bonus/LWF are stubs per slice 5; values are informative until verified.</p>
+                    <p>Gratuity is not calculated or payable through payroll (Tier-1 honesty gate G2): the settlement shows not_calculated and excludes it from payable totals. Bonus/LWF are stubs per slice 5; values are informative until verified.</p>
                   </div>
                 </div>
               )}
@@ -846,7 +861,7 @@ export default function PayRunDetail() {
               ) : (
                 <p className="text-sm text-text-secondary">Load a settlement to see statutory notes (gratuity Act, bonus/LWF stubs).</p>
               )}
-              <p className="text-xs text-text-secondary">Pack stays pending_verification — no backend flip, no rate edits; F&F currently not gated (200 with gratuity) but filings gate 409.</p>
+              <p className="text-xs text-text-secondary">Pack stays pending_verification — no backend flip, no rate edits; F&F shows gratuity not_calculated and filings gate 409.</p>
             </TabsContent>
           </Tabs>
         </div>

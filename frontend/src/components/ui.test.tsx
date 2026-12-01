@@ -22,7 +22,7 @@ function EmptyStateTest({
   action?: React.ReactNode
 } = {}) {
   return (
-    <div className="mk-card p-8 text-center mk-reveal">
+    <div className="card p-8 text-center">
       {illustration && <div className="mx-auto mb-4" data-testid="empty-illustration">{illustration}</div>}
       <p className="mk-h2 text-fg mb-2" data-testid="empty-title">{title}</p>
       {description && <p className="max-w-sm mx-auto text-fg-muted">{description}</p>}

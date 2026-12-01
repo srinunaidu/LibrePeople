@@ -21,6 +21,7 @@ import {
   ADMIN_ALIASES,
   ADMIN_GROUPS,
   GOTO_ENTRIES,
+  HIDDEN_REDIRECTS,
   NAV_SECTIONS,
   allAdminTargets,
   bottomNavSections,
@@ -141,7 +142,10 @@ describe("aliases never surface in the nav", () => {
 describe("rail↔routes parity", () => {
   test("console lists every canonical /admin/* route exactly once", () => {
     const adminRoutes = appRoutes().filter((p) => p.startsWith("/admin/"))
-    const canonical = adminRoutes.filter((p) => !(p in ADMIN_ALIASES))
+    // Alias keys redirect via AliasRedirect and hidden flag-only/shim paths
+    // redirect to their module canonical — neither is listed in the console.
+    const hidden = new Set(Object.keys(HIDDEN_REDIRECTS))
+    const canonical = adminRoutes.filter((p) => !(p in ADMIN_ALIASES) && !hidden.has(p))
     const listed = allAdminTargets()
     expect(new Set(listed).size).toBe(listed.length)
     expect([...listed].sort()).toEqual([...canonical].sort())
@@ -202,37 +206,25 @@ describe("ShortcutHelp renders from the GOTO registry", () => {
 
   test("D4 g-letters are assigned as resolved", () => {
     const byLabel = new Map(GOTO_ENTRIES.map((e) => [e.label, e.gKey]))
-    expect(byLabel.get("Org")).toBe("o")
-    expect(byLabel.get("Comp")).toBe("c")
-    expect(byLabel.get("Documents")).toBe("d")
-    expect(byLabel.get("ER")).toBe("v")
-    expect(byLabel.get("Helpdesk")).toBe("i")
-    expect(byLabel.get("Workflows")).toBe("w")
+    expect(byLabel.get("Home")).toBe("h")
+    expect(byLabel.get("People")).toBe("p")
+    expect(byLabel.get("Time")).toBe("t")
+    expect(byLabel.get("Leave")).toBe("l")
+    expect(byLabel.get("Pay")).toBe("y")
+    expect(byLabel.get("Hire")).toBe("r")
+    expect(byLabel.get("More")).toBe("e")
   })
 })
 
-/* AC2 mapping table: section → canonical path + roles that may see it. */
+/* Wave 2 IA mapping table: the 7 PRD 4.4 primaries → canonical path + roles. */
 const SECTION_ACCESS: { key: string; to: string; roles: NavRole[] }[] = [
-  { key: "overview", to: "/dashboard", roles: ["SuperAdmin", "HR", "Manager", "Associate", "PayrollViewer"] },
+  { key: "home", to: "/dashboard", roles: ["SuperAdmin", "HR", "Manager", "Associate", "PayrollViewer"] },
   { key: "people", to: "/people", roles: ["SuperAdmin", "HR", "Manager", "Associate"] },
-  { key: "org", to: "/admin/org-chart", roles: ["SuperAdmin", "HR", "Manager", "Associate"] },
-  { key: "recruit", to: "/recruiting", roles: ["SuperAdmin", "HR", "Manager"] },
-  { key: "onboard", to: "/onboarding", roles: ["SuperAdmin", "HR", "Manager", "Associate"] },
   { key: "time", to: "/time", roles: ["SuperAdmin", "HR", "Manager", "Associate", "PayrollViewer"] },
   { key: "leave", to: "/leave", roles: ["SuperAdmin", "HR", "Manager", "Associate", "PayrollViewer"] },
-  { key: "comp", to: "/platform/benefits", roles: ["SuperAdmin", "HR", "PayrollViewer"] },
-  { key: "payroll", to: "/platform/payroll", roles: ["SuperAdmin", "HR", "PayrollViewer"] },
-  { key: "expenses", to: "/expenses", roles: ["SuperAdmin", "HR", "Manager", "Associate", "PayrollViewer"] },
-  { key: "documents", to: "/admin/documents", roles: ["SuperAdmin", "HR", "Manager", "Associate"] },
-  { key: "assets", to: "/assets", roles: ["SuperAdmin", "HR", "Manager", "Associate"] },
-  { key: "er", to: "/admin/er-cases", roles: ["SuperAdmin", "HR", "Manager"] },
-  { key: "performance", to: "/platform/performance", roles: ["SuperAdmin", "HR", "Manager", "Associate"] },
-  { key: "learning", to: "/platform/learning", roles: ["SuperAdmin", "HR", "Manager", "Associate"] },
-  { key: "helpdesk", to: "/admin/hrhelp-cases", roles: ["SuperAdmin", "HR", "Manager", "Associate"] },
-  { key: "reports", to: "/reports", roles: ["SuperAdmin", "HR", "Manager", "PayrollViewer"] },
-  { key: "workflows", to: "/admin/workflow", roles: ["SuperAdmin", "HR", "Manager"] },
-  { key: "integrations", to: "/platform/integrations", roles: ["SuperAdmin", "HR", "Manager"] },
-  { key: "admin", to: "/client-onboarding", roles: ["SuperAdmin", "HR"] },
+  { key: "pay", to: "/platform/payroll", roles: ["SuperAdmin", "HR", "PayrollViewer"] },
+  { key: "hire", to: "/recruiting", roles: ["SuperAdmin", "HR", "Manager"] },
+  { key: "more", to: "/reports", roles: ["SuperAdmin", "HR", "Manager", "PayrollViewer"] },
 ]
 
 const ALL_ROLES: NavRole[] = ["SuperAdmin", "HR", "Manager", "Associate", "PayrollViewer"]
@@ -340,13 +332,13 @@ describe("D6 lenses are pure filters over the config", () => {
     const keys = (lens: Parameters<typeof sectionsForLens>[0]) =>
       sectionsForLens(lens).map((s) => s.section).sort()
     expect(keys("manager")).toEqual(
-      ["assets", "documents", "er", "expenses", "helpdesk", "integrations", "leave", "learning", "onboard", "org", "overview", "people", "performance", "recruit", "reports", "time", "workflows"].sort()
+      ["hire", "home", "leave", "more", "people", "time"].sort()
     )
     expect(keys("employee")).toEqual(
-      ["assets", "documents", "expenses", "helpdesk", "leave", "learning", "onboard", "org", "overview", "people", "performance", "time"].sort()
+      ["home", "leave", "people", "time"].sort()
     )
     expect(keys("payroll")).toEqual(
-      ["comp", "expenses", "leave", "overview", "payroll", "reports", "time"].sort()
+      ["home", "leave", "more", "pay", "time"].sort()
     )
     expect(keys("admin")).toEqual(NAV_SECTIONS.map((s) => s.section).sort())
   })
@@ -385,7 +377,7 @@ describe("responsive bottom bar + breadcrumbs", () => {
       "/people",
       "/time",
       "/leave",
-      "/expenses",
+      "/reports",
     ])
   })
 
@@ -400,20 +392,21 @@ describe("responsive bottom bar + breadcrumbs", () => {
     )
     fireEvent.click(screen.getByRole("button", { name: "Open navigation" }))
     const drawer = screen.getByRole("navigation", { name: "Mobile navigation" })
-    expect(drawer.textContent).toContain("Onboard")
-    expect(drawer.textContent).toContain("My Assets")
+    expect(drawer.textContent).toContain("People")
+    expect(drawer.textContent).toContain("Cost Centres")
     expect(drawer.textContent).not.toContain("Payroll overview")
+    expect(drawer.textContent).not.toContain("New Expense")
   })
 
   test("bottom bar: max 5 items, priority order, role-filtered", () => {
     const items = bottomNavSections("SuperAdmin").map((s) => s.to)
-    expect(items).toEqual(["/dashboard", "/people", "/time", "/leave", "/expenses"])
+    expect(items).toEqual(["/dashboard", "/people", "/time", "/leave", "/reports"])
     expect(bottomNavSections("PayrollViewer").map((s) => s.to)).toEqual([
       "/dashboard",
       "/time",
       "/leave",
-      "/expenses",
       "/reports",
+      "/platform/payroll",
     ])
     for (const role of ALL_ROLES) {
       expect(bottomNavSections(role).length, role).toBeLessThanOrEqual(5)
@@ -422,18 +415,18 @@ describe("responsive bottom bar + breadcrumbs", () => {
 
   test("breadcrumbs extend to the new sections", () => {
     expect(breadcrumbFor("/dashboard")).toEqual([{ label: "Home", href: "/dashboard" }])
-    expect(breadcrumbFor("/admin/org-chart").map((b) => b.label)).toEqual(["Home", "Org"])
+    expect(breadcrumbFor("/admin/org-chart").map((b) => b.label)).toEqual(["Home", "Admin", "Organization", "Org Chart"])
     expect(breadcrumbFor("/leave/ledger").map((b) => b.label)).toEqual(["Home", "Leave", "Ledger & Reconciliation"])
     expect(breadcrumbFor("/leave/ledger/7").map((b) => b.label)).toEqual(["Home", "Leave", "Ledger & Reconciliation"])
-    expect(breadcrumbFor("/admin/documents").map((b) => b.label)).toEqual(["Home", "Documents"])
+    expect(breadcrumbFor("/admin/documents").map((b) => b.label)).toEqual(["Home", "Admin", "Compliance & Audit", "Documents Library"])
     expect(breadcrumbFor("/admin/salary-revisions").map((b) => b.label)).toEqual([
       "Home",
       "Admin",
       "Pay & Benefits",
       "Salary Revisions",
     ])
-    expect(breadcrumbFor("/platform/payroll/runs").map((b) => b.label)).toEqual(["Home", "Payroll", "Pay runs"])
-    expect(breadcrumbFor("/recruiting").map((b) => b.label)).toEqual(["Home", "Recruit"])
-    expect(breadcrumbFor("/platform/integrations").map((b) => b.label)).toEqual(["Home", "Integrations"])
+    expect(breadcrumbFor("/platform/payroll/runs").map((b) => b.label)).toEqual(["Home", "Pay", "Pay runs"])
+    expect(breadcrumbFor("/recruiting").map((b) => b.label)).toEqual(["Home", "Hire"])
+    expect(breadcrumbFor("/reports").map((b) => b.label)).toEqual(["Home", "More"])
   })
 })

@@ -46,11 +46,13 @@ import datetime  # noqa: E402
 import re  # noqa: E402
 from decimal import Decimal  # noqa: E402
 
+import pyotp  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 from app.main import app  # noqa: E402
 from app.core.database import Base, engine, SessionLocal  # noqa: E402
-from app.core.security import get_password_hash  # noqa: E402
+from app.core.mfa import generate_totp_secret  # noqa: E402
+from app.core.security import encrypt_secret, get_password_hash  # noqa: E402
 from app.models.user import User  # noqa: E402
 from app.models.department import Department  # noqa: E402
 from app.models.job import Job  # noqa: E402
@@ -88,6 +90,41 @@ def _reset() -> None:
 
 _reset()
 
+#: Fixture TOTP secrets for the MFA-enrolled role accounts this suite signs
+#: in as. Their logins answer 202 mfa_required (access None, challenge-only)
+#: and finish at POST /auth/mfa/challenge; the secrets stand in for the
+#: authenticator app.
+_SECRETS: dict[str, str] = {}
+
+
+def _secret_for(username: str) -> str:
+    if username not in _SECRETS:
+        _SECRETS[username] = generate_totp_secret()
+    return _SECRETS[username]
+
+
+def _login_with_challenge(username: str, password: str):
+    """POST /login, finishing a 202 MFA challenge with the fixture secret."""
+    r = client.post(
+        "/api/v1/auth/login",
+        json={"username": username, "password": password},
+    )
+    if r.status_code == 202 and r.json().get("mfa_required"):
+        assert _SECRETS.get(username) is not None, (
+            f"no fixture TOTP secret for {username}"
+        )
+        assert r.json().get("access_token") is None, (
+            "challenge must carry no session token"
+        )
+        r = client.post(
+            "/api/v1/auth/mfa/challenge",
+            json={
+                "mfa_token": r.json()["mfa_token"],
+                "totp_code": pyotp.TOTP(_SECRETS[username]).now(),
+            },
+        )
+    return r
+
 db = SessionLocal()
 if not db.query(User).filter(User.username == "secadmin").first():
     db.add(
@@ -98,6 +135,7 @@ if not db.query(User).filter(User.username == "secadmin").first():
             role="SuperAdmin",
             is_active=True,
             mfa_enabled=True,  # break-glass + MFA-enforced endpoints need this
+            mfa_secret_hash=encrypt_secret(_secret_for("secadmin")),
         )
     )
     db.commit()
@@ -133,10 +171,7 @@ def check(name: str, condition: bool, detail: str = "") -> None:
 
 
 def admin_headers():
-    tok = client.post(
-        "/api/v1/auth/login",
-        json={"username": "secadmin", "password": "AdminPass123"},
-    ).json()["access_token"]
+    tok = _login_with_challenge("secadmin", "AdminPass123").json()["access_token"]
     return {"Authorization": f"Bearer {tok}"}
 
 
@@ -408,7 +443,13 @@ check(
 _sess.close()
 limiter.reset("login", "testclient")
 rr = client.post("/api/v1/auth/login", json={"username": "secadmin", "password": "AdminPass123"})
-check("correct password is refused while the account is locked", rr.status_code == 403, f"got {rr.status_code}")
+check("correct password is refused while the account is locked", rr.status_code == 401, f"got {rr.status_code}")
+check(
+    "the locked-account refusal is the generic failure, not an oracle",
+    rr.json().get("error", {}).get("message") == "Incorrect username or password"
+    and "retry-after" not in rr.headers,
+    f"got {rr.status_code}: {rr.text[:150]}",
+)
 _sess = SessionLocal()
 _fixture = _sess.query(User).filter(User.username == "secadmin").first()
 _fixture.failed_login_count = 0
@@ -418,7 +459,7 @@ _sess.commit()
 _sess.close()
 
 limiter.reset("login", "testclient")
-rr = client.post("/api/v1/auth/login", json={"username": "secadmin", "password": "AdminPass123"})
+rr = _login_with_challenge("secadmin", "AdminPass123")
 check("correct credentials still work after reset", rr.status_code == 200, f"got {rr.status_code}")
 
 # User enumeration: unknown user and wrong password must be indistinguishable.
@@ -683,14 +724,13 @@ if not sess2.query(User).filter(User.username == "secadmin2").first():
             role="SuperAdmin",
             is_active=True,
             mfa_enabled=True,  # MFA-enforced world: privileged users are enrolled
+            mfa_secret_hash=encrypt_secret(_secret_for("secadmin2")),
         )
     )
     sess2.commit()
 sess2.close()
 H2 = admin_headers.__wrapped__() if hasattr(admin_headers, "__wrapped__") else H
-tok2 = client.post(
-    "/api/v1/auth/login", json={"username": "secadmin2", "password": "AdminPass123"}
-).json()["access_token"]
+tok2 = _login_with_challenge("secadmin2", "AdminPass123").json()["access_token"]
 H2 = {"Authorization": f"Bearer {tok2}"}
 
 r = client.post(f"/api/v1/payroll/runs/{run_id}/approve", headers=H2)
@@ -978,6 +1018,10 @@ PUBLIC_OPERATIONS = (
     "POST /api/v1/auth/register",
     "POST /api/v1/auth/refresh",
     "GET /api/v1/onboarding-portal/company",
+    # First-run setup (§5.1): bearer-free by necessity — a fresh install has
+    # no credentials yet. Post-setup they answer state booleans only.
+    "GET /api/v1/onboarding-portal/setup/status",
+    "POST /api/v1/onboarding-portal/setup/admin/verify",
     # The public contact form. It is the product's only unauthenticated
     # write, and it is rate limited and closed to every field but its own.
     "POST /api/v1/public/contact",
@@ -1158,6 +1202,11 @@ try:
                 is_active=True,
                 employee_id=_role_links.get(_role),
                 mfa_enabled=_role in ("SuperAdmin", "HR"),  # item 10: privileged users are enrolled
+                mfa_secret_hash=(
+                    encrypt_secret(_secret_for(_username))
+                    if _role in ("SuperAdmin", "HR")
+                    else None
+                ),
             )
         )
     _role_sess.commit()
@@ -1170,10 +1219,7 @@ limiter.reset("login", "testclient")
 
 ROLE_HEADERS: dict[str, dict] = {}
 for _role, _username in ROLE_ACCOUNTS.items():
-    _resp = client.post(
-        "/api/v1/auth/login",
-        json={"username": _username, "password": ROLE_PASSWORD},
-    )
+    _resp = _login_with_challenge(_username, ROLE_PASSWORD)
     if _resp.status_code != 200:
         check(
             f"the {_role} account can sign in",
@@ -1198,6 +1244,7 @@ check(
 #: is the statement of intent that the checks below hold the code to, so
 #: a change to the code that is not a change of intent fails here.
 ROLE_MATRIX = {
+    "GET /api/v1/admin/audit/": ("SuperAdmin, HR"),
     "GET /api/v1/admin/audit/verify": ("SuperAdmin, HR"),
     "GET /api/v1/admin/jobs": ("SuperAdmin, HR"),
     "GET /api/v1/admin/jobs/{job_id}": ("SuperAdmin, HR"),
@@ -1220,6 +1267,7 @@ ROLE_MATRIX = {
     "GET /api/v1/applications/{application_id}": ("SuperAdmin, HR"),
     "GET /api/v1/auth/me": ("SuperAdmin, HR, Manager, Associate, PayrollViewer"),
     "GET /api/v1/auth/mfa/status": ("SuperAdmin, HR, Manager, Associate, PayrollViewer"),
+    "POST /api/v1/auth/mfa/challenge": ("SuperAdmin, HR, Manager, Associate, PayrollViewer"),
     "GET /api/v1/auth/users": ("SuperAdmin, HR"),
     "GET /api/v1/benefits/benefit-enrollments": ("SuperAdmin, HR, Manager, Associate"),
     "GET /api/v1/benefits/benefit-plans": ("SuperAdmin, HR, Manager, Associate, PayrollViewer"),
@@ -1277,6 +1325,7 @@ ROLE_MATRIX = {
     "GET /api/v1/forecasting/scenarios/{scenario_id}": ("SuperAdmin, HR, Manager"),
     "GET /api/v1/forecasting/scenarios/{scenario_id}/versions": ("SuperAdmin, HR, Manager"),
     "GET /api/v1/import-export/columns/{entity}": ("SuperAdmin, HR"),
+    "GET /api/v1/import-export/employee-template.csv": ("SuperAdmin, HR"),
     "GET /api/v1/import-export/entities": ("SuperAdmin, HR"),
     "GET /api/v1/import-export/export/{entity}": ("SuperAdmin, HR"),
     "GET /api/v1/import-export/import/{entity}/progress/{job_id}": ("SuperAdmin, HR"),
@@ -1451,6 +1500,9 @@ ROLE_MATRIX = {
     "POST /api/v1/offboarding/terminations": ("SuperAdmin, HR"),
     "POST /api/v1/offboarding/terminations/{termination_id}/cancel": ("SuperAdmin, HR"),
     "POST /api/v1/offboarding/terminations/{termination_id}/complete": ("SuperAdmin, HR"),
+    # Wave7 hire lane: the separated last-day action (actor + timestamp, the
+    # only path that flips the employee). Same gate as the other writes.
+    "POST /api/v1/offboarding/terminations/{termination_id}/last-day": ("SuperAdmin, HR"),
     "POST /api/v1/offers/": ("SuperAdmin, HR"),
     "POST /api/v1/offers/{offer_id}/accept": ("SuperAdmin, HR"),
     "POST /api/v1/offers/{offer_id}/hire": ("SuperAdmin, HR"),
@@ -1461,6 +1513,7 @@ ROLE_MATRIX = {
     "POST /api/v1/onboarding-portal/clients/{client_id}/migrations/{job_id}/cancel": ("SuperAdmin"),
     "POST /api/v1/onboarding-portal/clients/{client_id}/migrations/{job_id}/run": ("SuperAdmin"),
     "POST /api/v1/onboarding-portal/clients/{client_id}/onboarding/steps": ("SuperAdmin"),
+    "POST /api/v1/onboarding-portal/setup/company": ("SuperAdmin",),
     "POST /api/v1/onboarding-portal/clients/{client_id}/onboarding/steps/{step_id}/complete": ("SuperAdmin"),
     "POST /api/v1/onboarding/tasks": ("SuperAdmin, HR"),
     "POST /api/v1/onboarding/{employee_id}/checklist": ("SuperAdmin, HR"),
@@ -1522,6 +1575,7 @@ ROLE_MATRIX = {
     "PUT /api/v1/offboarding/terminations/{termination_id}": ("SuperAdmin, HR"),
     "PUT /api/v1/offers/{offer_id}": ("SuperAdmin, HR"),
     "PUT /api/v1/onboarding-portal/clients/{client_id}/feature-flags/{key}": ("SuperAdmin"),
+    "PUT /api/v1/onboarding-portal/company": ("SuperAdmin"),
     "PUT /api/v1/onboarding-portal/clients/{client_id}/integrations/{integration_id}": ("SuperAdmin"),
     "PUT /api/v1/onboarding-portal/clients/{client_id}/settings/{key}": ("SuperAdmin"),
     "PUT /api/v1/onboarding/documents/{document_id}": ("SuperAdmin, HR"),
@@ -1687,8 +1741,33 @@ for _op in sorted(ROLE_MATRIX):
             "target_username": ROLE_ACCOUNTS["Associate"],
             "current_password": ROLE_PASSWORD,
         }
-    if _op == "POST /api/v1/auth/mfa/reset":
-        # The reset requires step-up with BOTH factors (password AND a
+    if _op == "POST /api/v1/onboarding-portal/setup/company":
+        # The singleton is corrected, never forked: reuse the live name and
+        # slug so the probe exercises the real path without renaming the
+        # suite's tenant row (break-glass below needs that row to exist).
+        _body = {
+            "name": "Security Matrix Company",
+            "slug": "matrix-probe",
+            "timezone": "Asia/Kolkata",
+            "locale": "en-IN",
+            "currency": "INR",
+            "primary_color": "#1D4ED8",
+        }
+        try:
+            _probe_company = _probe_client.get("/api/v1/onboarding-portal/company")
+            if _probe_company.status_code == 200:
+                _c = _probe_company.json()
+                _body = {
+                    "name": _c["name"],
+                    "slug": _c["slug"],
+                    "timezone": _c.get("timezone") or "Asia/Kolkata",
+                    "locale": _c.get("locale") or "en-IN",
+                    "currency": _c.get("currency") or "INR",
+                    "primary_color": _c.get("primary_color") or "#1D4ED8",
+                }
+        except Exception:  # noqa: BLE001
+            pass
+    if _op == "POST /api/v1/auth/mfa/reset":        # The reset requires step-up with BOTH factors (password AND a
         # current TOTP code). The probe cycles the SuperAdmin account
         # through disable -> enroll -> confirm to hold a fresh known
         # secret, then targets the unenrolled Associate probe: step-up
@@ -1881,6 +1960,19 @@ _step_login = client.post(
     "/api/v1/auth/login",
     json={"username": _STEP_UP_ACTOR, "password": _STEP_UP_PASSWORD},
 )
+if _step_login.status_code == 202 and _step_login.json().get("mfa_required"):
+    # Wave 5: an enrolled second factor finishes login at
+    # POST /auth/mfa/challenge — the password step mints no session tokens.
+    # The fixture secret stands in for the authenticator app.
+    import pyotp as _step_pyotp  # noqa: E402
+
+    _step_login = client.post(
+        "/api/v1/auth/mfa/challenge",
+        json={
+            "mfa_token": _step_login.json()["mfa_token"],
+            "totp_code": _step_pyotp.TOTP(_step_secret).now(),
+        },
+    )
 _step_headers = (
     {"Authorization": f"Bearer {_step_login.json()['access_token']}"}
     if _step_login.status_code == 200

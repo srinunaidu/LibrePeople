@@ -35,6 +35,8 @@ os.environ["MIGRATE_ON_STARTUP"] = "false"
 os.environ["BACKEND_CORS_ORIGINS"] = ""
 os.environ["ALLOW_SELF_REGISTRATION"] = "false"
 os.environ["LOG_LEVEL"] = "CRITICAL"
+os.environ["FIELD_ENCRYPTION_KEYS"] = "lp-test-key:local-test-field-encryption-secret-0123456789"
+os.environ["FIELD_ENCRYPTION_ACTIVE_KEY_ID"] = "lp-test-key"
 
 try:
     os.remove(DB_PATH)
@@ -43,6 +45,7 @@ except FileNotFoundError:
 
 from datetime import datetime  # noqa: E402
 
+import pyotp  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from sqlalchemy import text  # noqa: E402
 from sqlalchemy.orm import Session  # noqa: E402
@@ -51,7 +54,8 @@ from app.main import app  # noqa: E402
 from app.core.audit import record_audit  # noqa: E402
 from app.core.audit_chain import GENESIS_HASH  # noqa: E402
 from app.core.database import Base, engine, SessionLocal  # noqa: E402
-from app.core.security import get_password_hash  # noqa: E402
+from app.core.mfa import generate_totp_secret  # noqa: E402
+from app.core.security import encrypt_secret, get_password_hash  # noqa: E402
 from app.models.audit import AuditChainHead, AuditLog  # noqa: E402
 from app.models.user import User  # noqa: E402
 
@@ -96,6 +100,11 @@ for username in ROLE_ACCOUNTS.values():
     if existing:
         db.delete(existing)
 db.commit()
+#: Fixture TOTP secrets for the MFA-enforced role accounts. Their logins
+#: answer 202 mfa_required (access None, challenge-only) and finish at the
+#: challenge; the secrets stand in for the authenticator app.
+_PS12_SECRETS: dict[str, str] = {}
+
 for role, username in ROLE_ACCOUNTS.items():
     db.add(
         User(
@@ -105,6 +114,11 @@ for role, username in ROLE_ACCOUNTS.items():
             role=role,
             is_active=True,
             mfa_enabled=role in ("SuperAdmin", "HR"),
+            mfa_secret_hash=(
+                encrypt_secret(_PS12_SECRETS.setdefault(username, generate_totp_secret()))
+                if role in ("SuperAdmin", "HR")
+                else None
+            ),
         )
     )
 db.commit()
@@ -112,6 +126,17 @@ db.commit()
 HEADERS: dict[str, dict] = {}
 for role, username in ROLE_ACCOUNTS.items():
     resp = client.post(LOGIN, json={"username": username, "password": PASSWORD})
+    if resp.status_code == 202 and resp.json().get("mfa_required"):
+        # An enrolled second factor finishes at the challenge; the fixture
+        # secret stands in for the authenticator app.
+        assert resp.json().get("access_token") is None
+        resp = client.post(
+            "/api/v1/auth/mfa/challenge",
+            json={
+                "mfa_token": resp.json()["mfa_token"],
+                "totp_code": pyotp.TOTP(_PS12_SECRETS[username]).now(),
+            },
+        )
     if resp.status_code != 200:
         check(f"the {role} account can sign in", False, f"status={resp.status_code}")
         continue
@@ -274,7 +299,7 @@ for role in ("Manager", "Associate", "PayrollViewer"):
     )
 
 r = client.get(VERIFY)
-check("an unauthenticated call answers 401", r.status_code == 401, f"got {r.status_code}")
+check("an unauthenticated call answers 403 (FN-07, no session prompt)", r.status_code == 403, f"got {r.status_code}")
 
 
 # ====[ an edited row ]=======================================================

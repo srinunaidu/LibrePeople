@@ -397,3 +397,29 @@ class DeviationsResponse(BaseModel):
     period_end: date
     deviations: List[DeviationEntry]
     summary: Dict[str, int]  # by kind and severity
+
+
+# --- Manual roster save (solver-absent path) --------------------------------- #
+
+class ManualRosterSaveRequest(BaseModel):
+    """Manually entered roster rows for when the solver is absent.
+
+    No solver output is fabricated: the rows the manager entered are
+    stored as-is, and a manual draft version records them for review.
+    """
+
+    location_code: Optional[str] = None
+    period_start: date
+    period_end: date
+    entries: List[RosterEntryCreate] = Field(default_factory=list)
+    notes: Optional[str] = None
+
+
+class ManualRosterSaveResponse(BaseModel):
+    """The manual save result: a draft shell around the stored rows."""
+
+    draft_id: int
+    status: str
+    solver_status: str
+    entry_count: int
+    entries: List[RosterEntryOut] = Field(default_factory=list)

@@ -240,7 +240,9 @@ def _summary(db: Session, employee_id: int) -> OnboardingSummary:
     tasks = get_tasks_for_employee(db, employee_id)
     documents = get_documents_for_employee(db, employee_id)
     total = len(tasks)
-    completed = sum(1 for t in tasks if t.status == "Completed")
+    # The boolean is the source of truth; the status string is the fallback
+    # for rows written before the boolean existed.
+    completed = sum(1 for t in tasks if bool(getattr(t, "is_completed", False)) or t.status == "Completed")
     percent = int((completed / total) * 100) if total else 0
     return OnboardingSummary(
         employee_id=employee_id,
@@ -316,7 +318,9 @@ def update_task_endpoint(
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
     was_completed = (task.status == "Completed")
-    task = update_task(db=db, db_obj=task, task_in=task_in)
+    # Completion records who did it and when (concrete booleans, wave7):
+    # the actor travels from the authenticated account into crud.update_task.
+    task = update_task(db=db, db_obj=task, task_in=task_in, actor=current_user.username)
     record_audit(
         db, current_user, "update_onboarding_task", "OnboardingTask", task.id,
         details="status=" + str(task.status),

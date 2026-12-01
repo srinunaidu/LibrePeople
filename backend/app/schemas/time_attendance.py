@@ -140,9 +140,20 @@ class TimeCorrectionOut(BaseModel):
     requested_by: Optional[int] = None
     decided_by: Optional[int] = None
     decided_at: Optional[datetime] = None
+    # Decision audit + immutable before-snapshot: orig values are never
+    # overwritten, the correction preserves history.
+    decision_note: Optional[str] = None
+    original_clock_in: Optional[datetime] = None
+    original_clock_out: Optional[datetime] = None
 
     class Config:
         from_attributes = True
+
+
+class TimesheetDecisionIn(BaseModel):
+    """Body for timesheet approve/return. A note is required to return."""
+
+    note: Optional[str] = None
 
 
 class PeriodLockCreate(BaseModel):

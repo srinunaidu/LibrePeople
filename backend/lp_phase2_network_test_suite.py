@@ -21,6 +21,8 @@ os.environ["BACKEND_CORS_ORIGINS"] = ""
 os.environ["ALLOW_SELF_REGISTRATION"] = "false"
 os.environ["ENVIRONMENT"] = "development"
 os.environ["LOG_LEVEL"] = "CRITICAL"
+os.environ["FIELD_ENCRYPTION_KEYS"] = "lp-test-key:local-test-field-encryption-secret-0123456789"
+os.environ["FIELD_ENCRYPTION_ACTIVE_KEY_ID"] = "lp-test-key"
 # The IP limiter must not interfere with the per-account lockout checks.
 os.environ["LOGIN_RATE_LIMIT_ATTEMPTS"] = "1000"
 os.environ["LOGIN_RATE_LIMIT_WINDOW_SECONDS"] = "300"
@@ -125,7 +127,8 @@ codes = [login("lp_lock_out", f"wrong-{i}").status_code for i in range(5)]
 check("the fifth failure is refused with the generic 401", codes[-1] == 401, f"codes={codes}")
 check("the account is locked after five failures", _user("lp_lock_out").locked_until is not None)
 r = login("lp_lock_out", PASSWORD)
-check("the correct password is refused while locked", r.status_code == 403, f"got {r.status_code}")
+check("the correct password is refused while locked", r.status_code == 401, f"got {r.status_code}")
+check("the locked refusal is the generic failure, not an oracle", r.json().get("error", {}).get("message") == "Incorrect username or password" and "retry-after" not in r.headers, r.text[:150])
 
 # Window: failures outside the window do not add up.
 _set_user(
@@ -157,7 +160,7 @@ for i in range(5):
     login("lp_lock_hdr", f"wrong-{i}", headers={"X-Forwarded-For": f"198.51.100.{i + 10}", "X-Forwarded-Host": "evil.example.com"})
 check("rotating forwarded headers does not stop the lockout", _user("lp_lock_hdr").locked_until is not None)
 r = login("lp_lock_hdr", PASSWORD, headers={"X-Forwarded-For": "203.0.113.200"})
-check("a fresh forwarded address does not unlock a locked account", r.status_code == 403, f"got {r.status_code}")
+check("a fresh forwarded address does not unlock a locked account", r.status_code == 401, f"got {r.status_code}")
 
 # A successful sign-in clears the count (authorised path after failures).
 _set_user("lp_lock_hdr2", failed_login_count=3, failed_login_window_started_at=datetime.now(timezone.utc))
@@ -458,11 +461,17 @@ _tok = client.post("/api/v1/auth/login", json={"username": "lp_lock_ok", "passwo
 _sess = SessionLocal()
 _sa = _sess.query(User).filter(User.username == "lp_net_super").first()
 if _sa is None:
-    _sa = User(username="lp_net_super", email="lp_net_super@example.com", hashed_password=get_password_hash(PASSWORD), role="SuperAdmin", is_active=True, mfa_enabled=True, must_change_password=False)
+    from app.core.mfa import generate_totp_secret as _lp_net_gen
+    from app.core.security import encrypt_secret as _lp_net_enc
+    _lp_net_secret = _lp_net_gen()
+    _sa = User(username="lp_net_super", email="lp_net_super@example.com", hashed_password=get_password_hash(PASSWORD), role="SuperAdmin", is_active=True, mfa_enabled=True, must_change_password=False, mfa_secret_hash=_lp_net_enc(_lp_net_secret))
     _sess.add(_sa)
     _sess.commit()
 _sess.close()
-_super_tok = login("lp_net_super", PASSWORD).json()["access_token"]
+_super_login = login("lp_net_super", PASSWORD)
+assert _super_login.status_code == 202 and _super_login.json().get("mfa_required") and _super_login.json().get("access_token") is None, _super_login.text[:150]
+import pyotp as _lp_net_pyotp
+_super_tok = client.post("/api/v1/auth/mfa/challenge", json={"mfa_token": _super_login.json()["mfa_token"], "totp_code": _lp_net_pyotp.TOTP(_lp_net_secret).now()}).json()["access_token"]
 SUPER = {"Authorization": f"Bearer {_super_tok}"}
 
 r = client.post(f"/api/v1/platform/webhooks/{HOOK_INTERNAL}/deliver", headers=SUPER)

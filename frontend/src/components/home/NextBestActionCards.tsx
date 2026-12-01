@@ -42,7 +42,7 @@ export function NextBestActionCards({
 
   if (visible.length === 0) {
     return (
-      <div className="mk-card p-6 text-center mb-6">
+      <div className="card p-6 text-center mb-6">
         <p className="text-sm text-fg-muted">{emptyMessage}</p>
       </div>
     )
@@ -55,7 +55,7 @@ export function NextBestActionCards({
         {visible.map((card) => (
           <div
             key={card.id}
-            className="mk-card p-4 flex flex-col gap-3 hover:shadow-md transition-shadow duration-150"
+            className="card p-4 flex flex-col gap-3"
           >
             <div className="flex items-start gap-3">
               <span className={cn("inline-flex items-center justify-center w-8 h-8 rounded-lg shrink-0", toneClasses[card.tone])}>

@@ -253,6 +253,28 @@ def import_template(
     )
 
 
+@router.get("/employee-template.csv", operation_id="importsEmployeeTemplateCsv")
+def employee_template_csv(
+    current_user: User = Depends(get_current_admin_user),
+):
+    """Download the canonical employee CSV template (Wave3 alias).
+
+    The same bytes as ``GET /import-export/template/employees``: the header
+    row is the entity's canonical columns from ``imports/spec.py`` (one
+    column per requirement group, ``id`` excluded) plus one example row, so
+    template and contract cannot drift. The canonical endpoint remains
+    ``/template/{entity}``; this alias exists so the People import flow has
+    a stable employee-specific URL.
+    """
+    return StreamingResponse(
+        iter([build_template("employees")]),
+        media_type="text/csv",
+        headers={
+            "Content-Disposition": 'attachment; filename="employees-template.csv"'
+        },
+    )
+
+
 @router.get("/columns/{entity}", operation_id="importsColumnsEntity")
 def import_columns(
     entity: str,

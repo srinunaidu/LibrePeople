@@ -40,7 +40,7 @@ import api, { errorMessage, isPendingVerification } from "@/lib/api"
 import { useFieldErrors } from "@/lib/useFieldErrors"
 import { useTenantNav } from "@/lib/tenantPath"
 import type { PayRunRow, PayrollPeriodRow } from "@/types"
-import { fmtDate, money, PayrollLinks } from "./shared"
+import { fmtDate, isWithheld, money, PayrollLinks, WithheldBanner } from "./shared"
 
 /** `REPORTS_ROLES` in `app/api/deps.py`: who may read a pay run. */
 const READ_ROLES = ["SuperAdmin", "HR", "PayrollViewer"]
@@ -190,6 +190,7 @@ export default function PayRuns() {
               fieldErrors.hasFieldErrors ? (
                 fieldErrors.globalError ? <p className="text-sm text-error-text mb-3" role="alert">{fieldErrors.globalError}</p> : null
               ) : (
+                isWithheld(formError) ? <div className="mb-3"><WithheldBanner /></div> :
                 isPendingVerification(formError) ? <div className="mb-3"><PendingVerificationAlert /></div> : <div className="mb-3"><RetryableAlert err={formError} title="The pay run could not be created" fallback="The pay run could not be created." /></div>
               )
             ) : null}

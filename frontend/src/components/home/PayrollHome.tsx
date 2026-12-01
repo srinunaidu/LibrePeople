@@ -4,6 +4,7 @@ import { useTenantNav } from "@/lib/tenantPath"
 import { Layout } from "@/components/Layout"
 import {
   Alert,
+  Button,
   EmptyState,
   LoadingRegion,
   PageHeader,
@@ -35,10 +36,12 @@ export default function PayrollHome() {
   const [runs, setRuns] = useState<PayRun[]>([])
   const [payslips, setPayslips] = useState<Payslip[]>([])
   const [labor, setLabor] = useState<any>(null)
+  const [reloadKey, setReloadKey] = useState(0)
 
   useEffect(() => {
     let cancelled = false
     async function load() {
+      setLoading(true)
       try {
         const [r, p, l] = await Promise.all([
           api.get("/payroll/runs").catch(() => ({ data: [] })),
@@ -50,14 +53,14 @@ export default function PayrollHome() {
         setPayslips(p.data || [])
         setLabor(l.data)
       } catch {
-        if (!cancelled) setError("We couldn't load the payroll workspace.")
+        if (!cancelled) setError("Couldn't load the payroll workspace. Please try again.")
       } finally {
         if (!cancelled) setLoading(false)
       }
     }
     load()
     return () => { cancelled = true }
-  }, [])
+  }, [reloadKey])
 
   const draftRuns = runs.filter((r) => r.status === "Draft").length
   const processingRuns = runs.filter((r) => r.status === "Processing").length
@@ -92,7 +95,19 @@ export default function PayrollHome() {
         description="Pay run status, payslip summary, and labour cost analysis."
       />
 
-      {error && <Alert tone="error">{error}</Alert>}
+      {error && (
+        <Alert
+          tone="error"
+          title="Couldn't load the payroll workspace"
+          action={
+            <Button size="sm" variant="secondary" onClick={() => { setError(""); setReloadKey((k) => k + 1) }}>
+              Retry
+            </Button>
+          }
+        >
+          {error}
+        </Alert>
+      )}
 
       {needs.length > 0 && <NeedsAction title="Needs your action" items={needs} emptyMessage="No pending payroll actions." />}
 

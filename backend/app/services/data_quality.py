@@ -618,10 +618,16 @@ def check_incomplete_onboarding(db: Session) -> Iterable[Issue]:
 
 @register("documents.expiring")
 def check_expiring_documents(db: Session) -> Iterable[Issue]:
-    """Documents expiring within 60 days, or already expired."""
+    """Documents expiring within 30 days, or already expired.
+
+    Wave7 (criterion 7): the queue is the expiring-soon (<=30d) plus
+    expired surface the documents library filters on (the same 30-day
+    rule as its Expiring badge). Anything further out is not actionable
+    for renewal and stays out of the queue.
+    """
     from app.models.core_hr import EmployeeDocument
 
-    soon = datetime.date.today() + datetime.timedelta(days=60)
+    soon = datetime.date.today() + datetime.timedelta(days=30)
     rows = (
         db.query(EmployeeDocument.id, EmployeeDocument.employee_id,
                  EmployeeDocument.document_type, EmployeeDocument.expiry_date)

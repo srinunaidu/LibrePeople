@@ -39,15 +39,20 @@ os.environ["MIGRATE_ON_STARTUP"] = "false"
 os.environ["BACKEND_CORS_ORIGINS"] = ""
 os.environ["ALLOW_SELF_REGISTRATION"] = "false"
 os.environ["LOG_LEVEL"] = "CRITICAL"
+os.environ["FIELD_ENCRYPTION_KEYS"] = "lp-test-key:local-test-field-encryption-secret-0123456789"
+os.environ["FIELD_ENCRYPTION_ACTIVE_KEY_ID"] = "lp-test-key"
 os.environ["LOGIN_RATE_LIMIT_ATTEMPTS"] = "1000"
 os.environ["LOGIN_RATE_LIMIT_WINDOW_SECONDS"] = "300"
 os.environ["LOGIN_MAX_FAILED_ATTEMPTS"] = "10"
 
 from fastapi.testclient import TestClient  # noqa: E402
 
+import pyotp  # noqa: E402
+
 from app.core.audit import record_audit, redact_details  # noqa: E402
 from app.core.database import Base, SessionLocal, engine  # noqa: E402
-from app.core.security import get_password_hash  # noqa: E402
+from app.core.mfa import generate_totp_secret  # noqa: E402
+from app.core.security import encrypt_secret, get_password_hash  # noqa: E402
 from app.main import app  # noqa: E402
 from app.models.audit import AuditLog  # noqa: E402
 from app.models.user import User  # noqa: E402
@@ -75,6 +80,8 @@ def check(name: str, ok: bool, detail: str = "") -> None:
         print(f"  FAIL  {name}  {detail}")
 
 
+_ADMIN_TOTP_SECRET = generate_totp_secret()
+
 with SessionLocal() as db:
     db.add_all([
         User(
@@ -84,6 +91,7 @@ with SessionLocal() as db:
             role="SuperAdmin",
             is_active=True,
             mfa_enabled=True,
+            mfa_secret_hash=encrypt_secret(_ADMIN_TOTP_SECRET),
         ),
         User(
             username=ASSOCIATE,
@@ -102,6 +110,19 @@ def token(username: str, password: str, ip: str = "198.51.100.10") -> str:
         json={"username": username, "password": password},
         headers={"X-Forwarded-For": ip},
     )
+    if response.status_code == 202 and response.json().get("mfa_required"):
+        # An enrolled second factor finishes login at the challenge; the
+        # fixture secret stands in for the authenticator app.
+        assert username == ADMIN, f"no fixture TOTP secret for {username}"
+        assert response.json().get("access_token") is None
+        response = client.post(
+            "/api/v1/auth/mfa/challenge",
+            json={
+                "mfa_token": response.json()["mfa_token"],
+                "totp_code": pyotp.TOTP(_ADMIN_TOTP_SECRET).now(),
+            },
+            headers={"X-Forwarded-For": ip},
+        )
     assert response.status_code == 200, response.text
     return response.json()["access_token"]
 
@@ -166,8 +187,8 @@ print("-" * 68)
 print("The row records a hashed source address")
 print("-" * 68)
 
-logins = [row for row in rows("login") if row.actor_name == ADMIN]
-check("the sign-in wrote an audit row", bool(logins), f"rows={len(logins)}")
+logins = [row for row in rows("mfa_challenge_succeeded") if row.actor_name == ADMIN]
+check("the challenge sign-in wrote an audit row", bool(logins), f"rows={len(logins)}")
 if logins:
     digest = logins[-1].source_ip_hash or ""
     check("the source address is a SHA-256 digest",
@@ -180,7 +201,7 @@ if logins:
 
 # The same address produces the same digest on a second request.
 second = token(ADMIN, ADMIN_PASSWORD, ip="198.51.100.10")
-logins = [row for row in rows("login") if row.actor_name == ADMIN]
+logins = [row for row in rows("mfa_challenge_succeeded") if row.actor_name == ADMIN]
 check("two requests from one address carry one digest",
       len({row.source_ip_hash for row in logins}) == 1,
       f"digests={ {row.source_ip_hash for row in logins} }")
@@ -202,7 +223,7 @@ try:
 finally:
     _audit_settings.TRUSTED_PROXY_CIDRS = _audit_orig_cidrs
     _audit_proxy._peer = _audit_orig_peer
-logins = [row for row in rows("login") if row.actor_name == ADMIN]
+logins = [row for row in rows("mfa_challenge_succeeded") if row.actor_name == ADMIN]
 check("a different address produces a different digest",
       len({row.source_ip_hash for row in logins}) == 2,
       f"digests={ {row.source_ip_hash for row in logins} }")
@@ -249,8 +270,12 @@ blocked = client.post(
     json={"username": ADMIN, "password": ADMIN_PASSWORD},
     headers={"X-Forwarded-For": "192.0.2.45"},
 )
-check("a locked account is refused", blocked.status_code == 403,
+check("a locked account is refused", blocked.status_code == 401,
       f"got {blocked.status_code}")
+check("the refusal is the generic failure, not a lockout oracle",
+      blocked.json().get("error", {}).get("message") == "Incorrect username or password"
+      and "retry-after" not in blocked.headers,
+      blocked.text[:150])
 check("the blocked attempt writes its own row",
       len(rows("login_blocked_locked")) == 1,
       f"rows={len(rows('login_blocked_locked'))}")

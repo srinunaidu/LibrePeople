@@ -40,17 +40,25 @@ export default function SuperAdminHome() {
   const [cases, setCases] = useState<any[]>([])
   const [requisitions, setRequisitions] = useState<any[]>([])
   const [violations, setViolations] = useState<any[]>([])
+  // Wave7: platform status from GET /admin/status — backup arrangement,
+  // last proven restore drill, and warnings. No settings values.
+  const [platformStatus, setPlatformStatus] = useState<{
+    backup?: { configured?: boolean; schedule?: string; last_success_at?: string | null; stale?: boolean | null; last_drill?: { at?: string | null; target?: string | null; result?: string | null } | null }
+    warnings?: { code?: string; message?: string }[]
+    upgrade?: { up_to_date?: boolean | null }
+  } | null>(null)
 
   useEffect(() => {
     let cancelled = false
     async function load() {
       try {
-        const [c, a, cs, r, v] = await Promise.all([
+        const [c, a, cs, r, v, st] = await Promise.all([
           api.get("/onboarding-portal/clients").catch(() => ({ data: [] })),
           api.get("/reports/audit?limit=10").catch(() => ({ data: [] })),
           api.get("/core-hr/cases").catch(() => ({ data: [] })),
           api.get("/requisitions/").catch(() => ({ data: [] })),
           api.get("/compliance/compliance-violations").catch(() => ({ data: [] })),
+          api.get("/admin/status").catch(() => ({ data: null })),
         ])
         if (cancelled) return
         setClients(c.data || [])
@@ -58,6 +66,7 @@ export default function SuperAdminHome() {
         setCases(cs.data || [])
         setRequisitions(r.data || [])
         setViolations(v.data || [])
+        setPlatformStatus(st.data || null)
 
         // Load integrations + flags for the first client if any
         if (c.data && c.data.length > 0) {
@@ -237,6 +246,48 @@ export default function SuperAdminHome() {
         <StatusPill status="SuperAdmin" />
         You have full access to all modules. Use the workspace rail to navigate to any area.
       </div>
+
+      {/* Wave7: admin status panel — backup arrangement, last proven
+          restore drill, upgrade state and warnings from /admin/status.
+          No settings values are read or rendered. */}
+      <SectionCard compact icon={<IconShield />} title="Platform status" description="Backup arrangement, last proven restore drill and upgrade state (GET /admin/status, read-only).">
+        {!platformStatus ? (
+          <p className="text-sm text-fg-muted px-5 py-3">Platform status is unavailable.</p>
+        ) : (
+          <dl className="px-5 py-3 grid sm:grid-cols-2 gap-x-6 gap-y-2 text-sm">
+            <div className="flex justify-between gap-3">
+              <dt className="text-fg-muted">Backup arranged</dt>
+              <dd className="font-medium">{platformStatus.backup?.configured ? "Yes" : "No"}</dd>
+            </div>
+            <div className="flex justify-between gap-3">
+              <dt className="text-fg-muted">Backup schedule</dt>
+              <dd className="font-medium">{platformStatus.backup?.schedule ?? "—"}</dd>
+            </div>
+            <div className="flex justify-between gap-3">
+              <dt className="text-fg-muted">Last backup</dt>
+              <dd className="font-medium">{platformStatus.backup?.last_success_at ?? "—"}</dd>
+            </div>
+            <div className="flex justify-between gap-3">
+              <dt className="text-fg-muted">Last restore drill</dt>
+              <dd className="font-medium">
+                {platformStatus.backup?.last_drill
+                  ? `${platformStatus.backup.last_drill.result ?? "recorded"} · ${platformStatus.backup.last_drill.at ?? "unknown time"}`
+                  : "None recorded"}
+              </dd>
+            </div>
+            <div className="flex justify-between gap-3">
+              <dt className="text-fg-muted">Schema up to date</dt>
+              <dd className="font-medium">
+                {platformStatus.upgrade?.up_to_date == null ? "—" : platformStatus.upgrade.up_to_date ? "Yes" : "No"}
+              </dd>
+            </div>
+            <div className="flex justify-between gap-3">
+              <dt className="text-fg-muted">Active warnings</dt>
+              <dd className="font-medium">{platformStatus.warnings?.length ?? 0}</dd>
+            </div>
+          </dl>
+        )}
+      </SectionCard>
 
       <div className="card p-4 text-xs text-fg-muted flex flex-wrap items-center gap-x-3 gap-y-1">
         <StatusPill status={`v${__BUILD__.version}`} />

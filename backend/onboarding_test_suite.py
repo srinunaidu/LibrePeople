@@ -70,7 +70,8 @@ from app.core.presets.loader import (  # noqa: E402
 from app.core.presets.modules import available_modules, served_router_tags  # noqa: E402
 from app.core.presets.readiness import check_readiness, read_facts  # noqa: E402
 from app.core.presets.tenant_state import TenantState, read_state, write_state  # noqa: E402
-from app.core.security import get_password_hash  # noqa: E402
+from app.core.mfa import generate_totp_secret  # noqa: E402
+from app.core.security import encrypt_secret, get_password_hash  # noqa: E402
 from app.models.audit import AuditLog  # noqa: E402
 from app.models.department import Department  # noqa: E402
 from app.models.employee import Employee  # noqa: E402
@@ -81,14 +82,42 @@ from app.models.scheduling import ShiftTemplate  # noqa: E402
 from app.models.user import User  # noqa: E402
 from app.main import app  # noqa: E402
 
+# The contract's single pytest command collects every suite file into ONE
+# process, but each suite authors its own process (own temp DATABASE_URL).
+# Rebind the engine + session factory to this suite's URL so suites stay
+# isolated under the shared process. Production code is untouched.
+import app.api.deps as _iso_deps  # noqa: E402
+import app.core.database as _iso_db  # noqa: E402
+from sqlalchemy import create_engine as _iso_mkengine  # noqa: E402
+from sqlalchemy.orm import sessionmaker as _iso_mksessions  # noqa: E402
+from sqlalchemy.pool import NullPool as _iso_NullPool  # noqa: E402
+
+_iso_fresh = _iso_mkengine(
+    os.environ["DATABASE_URL"],
+    poolclass=_iso_NullPool,
+    connect_args={"check_same_thread": False},
+)
+_iso_db.engine = _iso_fresh
+_iso_db.SessionLocal = _iso_mksessions(autocommit=False, autoflush=False, bind=_iso_fresh)
+_iso_deps.SessionLocal = _iso_db.SessionLocal
+engine = _iso_fresh
+SessionLocal = _iso_db.SessionLocal
+
 Base.metadata.create_all(bind=engine)
+
+#: Fixture TOTP secret: preset_admin is MFA-enrolled, so the login answers
+#: 202 mfa_required and token() finishes the challenge.
+_PRESET_ADMIN_SECRET = generate_totp_secret()
 
 session = SessionLocal()
 session.add(User(
     username="preset_admin", email="preset_admin@example.com",
     hashed_password=get_password_hash("PresetPass12345"),
     role="SuperAdmin", is_active=True,
-    mfa_enabled=True,  # MFA-enforced world: privileged users are enrolled
+    # MFA-enrolled like every privileged account in the MFA-enforced
+    # world; token() below finishes the challenge to get a session token.
+    mfa_enabled=True,
+    mfa_secret_hash=encrypt_secret(_PRESET_ADMIN_SECRET),
 ))
 session.add(User(
     username="preset_associate", email="preset_associate@example.com",
@@ -125,10 +154,23 @@ def check(name: str, ok: bool, detail: str = "") -> None:
 
 
 def token(username: str) -> str:
+    import pyotp as _preset_pyotp
+
     response = client.post(
         "/api/v1/auth/login",
         json={"username": username, "password": "PresetPass12345"},
     )
+    if response.status_code == 202 and response.json().get("mfa_required"):
+        assert response.json().get("access_token") is None
+        secret = {"preset_admin": _PRESET_ADMIN_SECRET}.get(username)
+        assert secret is not None, f"no fixture TOTP secret for {username}"
+        response = client.post(
+            "/api/v1/auth/mfa/challenge",
+            json={
+                "mfa_token": response.json()["mfa_token"],
+                "totp_code": _preset_pyotp.TOTP(secret).now(),
+            },
+        )
     return response.json()["access_token"]
 
 
@@ -864,10 +906,72 @@ check("company settings round-trip reads back the update",
 # ==========================================================================
 print()
 print("=" * 68)
+print("ONBOARDING TASKS — concrete booleans with actor and timestamp (wave7)")
+print("=" * 68)
+
+from app.models.employee import Employee as _ObEmployee  # noqa: E402
+
+_s = SessionLocal()
+try:
+    _emp = _s.query(_ObEmployee).filter(_ObEmployee.employee_id == "EMP-PRESET-1").first()
+    _emp_id = _emp.id
+finally:
+    _s.close()
+
+response = client.post(
+    "/api/v1/onboarding/tasks",
+    headers=ADMIN,
+    json={"employee_id": _emp_id, "title": "Collect signed offer letter",
+          "category": "Documents"},
+)
+check("a task is created with a non-empty title",
+      response.status_code == 201 and (response.json().get("title") or "").strip(),
+      f"got {response.status_code}: {response.text[:200]}")
+_task_id = response.json().get("id")
+check("a new task is not completed (boolean default false)",
+      response.status_code == 201 and response.json().get("is_completed") is False,
+      response.text[:200])
+
+response = client.put(
+    f"/api/v1/onboarding/tasks/{_task_id}",
+    headers=ADMIN,
+    json={"status": "Completed"},
+)
+body = response.json() if response.status_code == 200 else {}
+check("completing a task flips the boolean",
+      response.status_code == 200 and body.get("is_completed") is True,
+      f"got {response.status_code}: {response.text[:200]}")
+check("completion records the actor",
+      body.get("completed_by") == "preset_admin", str(body.get("completed_by")))
+check("completion records the timestamp",
+      bool(body.get("completed_at")), str(body.get("completed_at")))
+
+response = client.put(
+    f"/api/v1/onboarding/tasks/{_task_id}",
+    headers=ADMIN,
+    json={"status": "Pending"},
+)
+body = response.json() if response.status_code == 200 else {}
+check("reopening a task clears the boolean and the record",
+      response.status_code == 200 and body.get("is_completed") is False
+      and body.get("completed_by") is None and body.get("completed_at") is None,
+      f"got {response.status_code}: {response.text[:200]}")
+
+# ==========================================================================
+print()
+print("=" * 68)
 print(f"==== ONBOARDING SUITE: {RESULTS['pass']} passed, {RESULTS['fail']} failed ====")
 if FAILURES:
     print("\nFailures:")
     for name, detail in FAILURES:
         print(f"  - {name}: {detail}")
 print("=" * 68)
-raise SystemExit(1 if RESULTS["fail"] else 0)
+if __name__ == "__main__":
+    raise SystemExit(1 if RESULTS["fail"] else 0)
+elif RESULTS["fail"]:
+    # Under pytest the module is imported (not __main__): a failed check
+    # must still fail the gate, so surface it as a collection error.
+    raise AssertionError(
+        "ONBOARDING SUITE failures: "
+        + "; ".join(f"{name}: {detail}" for name, detail in FAILURES)
+    )

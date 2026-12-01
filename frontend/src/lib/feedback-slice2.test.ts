@@ -109,7 +109,10 @@ describe("slice 2 — API-enforced authz reflected in UI", () => {
     if (!/api\.get\(`\/onboarding-portal\/clients\/\$\{id\}\/(feature-flags|settings|integrations)`\)/.test(src)) continue
     test(`${page}: SuperAdmin gate + permission-denied state`, () => {
       expect(src).toMatch(/canWrite = user\?\.role === "SuperAdmin"|isSuperAdmin|canAdmin/)
-      expect(src).toContain("Not visible for your role")
+      // Wave 5: HistoricalRecord keeps the SuperAdmin-only corrections
+      // form but shows the admin audit trail to HR too, so its gate copy
+      // names the gated part instead of the whole page.
+      expect(src).toMatch(/Not visible for your role|Corrections need SuperAdmin/)
     })
   }
 
@@ -137,11 +140,13 @@ describe("slice 2 — real data, real actions, persistence", () => {
     expect(src).toContain("await load()")
   })
 
-  test("WorkflowApproval uses the real onboarding endpoints and schema", () => {
+  test("WorkflowApproval uses the shared approval queue endpoints and schema", () => {
     const src = readPage("WorkflowApproval.tsx")
-    expect(src).toContain("/onboarding`)")
-    expect(src).toContain("key, title:")
-    expect(src).toContain("/complete`)")
+    expect(src).toContain("/approvals/queue")
+    expect(src).toContain("/approvals/delegations")
+    expect(src).toContain("approvals/${id}/")
+    expect(src).toContain("age_days")
+    expect(src).toContain("delegat")
     expect(src).not.toContain("required_approval")
   })
 

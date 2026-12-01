@@ -1,5 +1,6 @@
 from fastapi import APIRouter
 from app.api.v1.endpoints import (
+    approvals,
     auth,
     employees,
     departments,
@@ -59,6 +60,7 @@ api_router.include_router(onboarding.router, prefix="/onboarding", tags=["onboar
 api_router.include_router(time_attendance.router, prefix="/time", tags=["time"])
 api_router.include_router(scheduling.router, prefix="/scheduling", tags=["scheduling"])
 api_router.include_router(leave.router, prefix="/leave", tags=["leave"])
+api_router.include_router(approvals.router, prefix="/approvals", tags=["approvals"])
 api_router.include_router(
     offboarding.router, prefix="/offboarding", tags=["offboarding"]
 )

@@ -81,6 +81,17 @@ reusable_oauth2 = OAuth2PasswordBearer(
     tokenUrl=f"{settings.API_V1_STR}/auth/login"
 )
 
+#: Bearer extractor for the audit trail that never raises on its own.
+#:
+#: The shared :data:`reusable_oauth2` (``auto_error=True``) answers a missing
+#: or malformed bearer with 401 before the endpoint's dependency runs, which
+#: is what the rest of the API wants. ``/admin/audit/*`` must answer 403
+#: instead (FN-07), so it reads the bearer here and turns "no bearer" into
+#: the shared 403 envelope itself.
+audit_oauth2 = OAuth2PasswordBearer(
+    tokenUrl=f"{settings.API_V1_STR}/auth/login", auto_error=False
+)
+
 #: Roles that may perform administrative operations.
 ADMIN_ROLES = ("SuperAdmin", "HR")
 
@@ -155,6 +166,11 @@ def get_current_user(
         # Returning 403 here made clients treat an expired session as
         # "forbidden" and prompt the user to sign in again.
         raise _unauthenticated() from None
+    if payload.get("purpose") == "mfa_challenge":
+        # The login-time challenge token is redeemable only at
+        # POST /auth/mfa/challenge. It is never a session credential: it
+        # must not open any endpoint, including this one.
+        raise _unauthenticated()
     if not token_data.username:
         raise _unauthenticated()
     user = db.query(User).filter(User.username == token_data.username).first()
@@ -191,6 +207,42 @@ def get_current_user_ignoring_password_state(
     return get_current_user(db=db, token=token)
 
 
+def _ensure_account_usable(user: User) -> User:
+    """Post-identity account gates shared by every protected endpoint.
+
+    Each failure is a 403: identity was established, but the account is not
+    permitted to use the API. Unenrolled SuperAdmin/HR accounts are refused
+    here (the MFA requirement); the MFA setup and recovery endpoints use the
+    ignoring-password-state base instead and stay reachable.
+    """
+    if not user.is_active:
+        # 403: identity is established, the account is simply not permitted.
+        raise HTTPException(status_code=403, detail="Inactive user")
+    if user.is_locked():
+        raise HTTPException(
+            status_code=403,
+            detail="Account is temporarily locked. Try again later.",
+        )
+    if getattr(user, "must_change_password", False):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "You must change your password before using this account."
+            ),
+        )
+    if is_mfa_enforced_role(user.role) and not getattr(
+        user, "mfa_enabled", False
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "Multi-factor authentication is required for your role. "
+                "Enroll at /auth/mfa/enroll."
+            ),
+        )
+    return user
+
+
 def get_current_active_user(
     current_user: User = Depends(get_current_user),
     _tenant: TenantContext = Depends(get_current_tenant),
@@ -213,39 +265,10 @@ def get_current_active_user(
     ``/auth/mfa/disable``) until it enrolls; there is no grace period.
 
     The tenant is resolved (and bound to the request context) as a side effect
-    of ``get_current_tenant`` above, so every protected endpoint carries an
+    of :func:`get_current_tenant` above, so every protected endpoint carries an
     explicit tenant attribution.
     """
-    if not current_user.is_active:
-        # 403: identity is established, the account is simply not permitted.
-        raise HTTPException(status_code=403, detail="Inactive user")
-    if current_user.is_locked():
-        raise HTTPException(
-            status_code=403,
-            detail="Account is temporarily locked. Try again later.",
-        )
-    if getattr(current_user, "must_change_password", False):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=(
-                "You must change your password before using this account."
-            ),
-        )
-    if is_mfa_enforced_role(current_user.role) and not getattr(
-        current_user, "mfa_enabled", False
-    ):
-        # Item 10: privileged users must be enrolled. This is the single
-        # choke point every privileged endpoint funnels through, so an
-        # unenrolled SuperAdmin/HR cannot reach them; the MFA setup and
-        # recovery endpoints use the ignoring-password-state base instead
-        # and stay reachable.
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=(
-                "Multi-factor authentication is required for your role. "
-                "Enroll at /auth/mfa/enroll."
-            ),
-        )
+    _ensure_account_usable(current_user)
     return current_user
 
 
@@ -329,6 +352,52 @@ def require_roles(*roles: str) -> Callable[..., User]:
     role check never lets a locked or password-expired account through.
     """
     return _build_role_dependency(get_current_active_user, roles)
+
+
+def require_roles_audit(*roles: str) -> Callable[..., User]:
+    """Like :func:`require_roles`, but an unauthenticated caller gets 403.
+
+    FN-07: the audit-trail endpoints must answer 403 to anonymous callers —
+    both UI fetches and direct API calls — so a missing bearer is a refusal,
+    never a session prompt. This mapping applies to ``/admin/audit/*`` only;
+    the rest of the API keeps the global 401 shape from
+    :func:`_unauthenticated`.
+    """
+    allowed = tuple(roles)
+    unknown = [r for r in allowed if r not in ALL_ROLES]
+    if unknown:
+        raise ValueError(
+            f"Unknown role(s) {unknown!r}. Known roles: {ALL_ROLES}"
+        )
+    if not allowed:
+        raise ValueError("require_roles_audit() needs at least one role")
+
+    def _dependency(
+        request: Request,
+        db: Session = Depends(get_db),
+        token: str | None = Depends(audit_oauth2),
+    ) -> User:
+        if not token:
+            raise forbidden(
+                "Authentication is required to access the audit trail."
+            )
+        try:
+            user = get_current_user(db=db, token=token)
+        except HTTPException as exc:
+            if exc.status_code == status.HTTP_401_UNAUTHORIZED:
+                raise forbidden(
+                    "Authentication is required to access the audit trail."
+                )
+            raise
+        # Same tenant + account gates as every protected endpoint; only the
+        # unauthenticated answer differs.
+        resolve_tenant(db, request)
+        _ensure_account_usable(user)
+        if user.role not in allowed:
+            raise forbidden("Your role does not permit this operation.")
+        return user
+
+    return _dependency
 
 
 def require_tenant() -> str:

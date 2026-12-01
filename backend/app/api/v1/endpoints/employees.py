@@ -35,8 +35,8 @@ from app.schemas.employee import (
 )
 from app.schemas.pagination import page_meta
 from app.crud.crud_employee import (
+    find_employee_conflict,
     get_employee,
-    get_employee_by_code,
     create_employee,
 )
 
@@ -307,15 +307,30 @@ def create_employee_endpoint(
                 update={"employee_id": generated_code}
             )
 
-        existing = get_employee_by_code(db, employee_code=employee_in.employee_id)
+        existing = find_employee_conflict(
+            db,
+            employee_code=employee_in.employee_id,
+            email=employee_in.email,
+        )
         if existing:
             # The contract declares 409 `duplicate_natural_key`, which is the
             # taxonomy's answer for a taken natural key. A bare 400 with prose
             # was a second, smaller contract drift on the same operation.
+            # The check is tenant-scoped and case-insensitive: `Foo@x.com`
+            # collides with `foo@X.com`, and so does `EMP-1` with `emp-1`.
+            dup_field, _dup_row = existing
+            if dup_field == "email":
+                raise conflict(
+                    "duplicate_natural_key",
+                    f"The address {employee_in.email!r} is already used by another employee.",
+                    entity="employee",
+                    field="email",
+                )
             raise conflict(
                 "duplicate_natural_key",
                 f"Employee number {employee_in.employee_id!r} is already used.",
                 entity="employee",
+                field="employee_id",
                 value=employee_in.employee_id,
             )
         # --- Slice 6: aadhaar encrypted at rest (pan/ifsc plain for column-size compat; helper available) ---
@@ -442,12 +457,10 @@ def _apply_update(
     if "manager_id" in data:
         ensure_manager_available(db, employee, data["manager_id"])
     if "email" in data:
-        other = (
-            db.query(Employee)
-            .filter(Employee.email == data["email"], Employee.id != employee.id)
-            .first()
+        dup = find_employee_conflict(
+            db, email=data["email"], exclude_id=employee.id
         )
-        if other is not None:
+        if dup is not None:
             raise conflict(
                 "duplicate_natural_key",
                 f"The address {data['email']!r} is already used by another employee.",
