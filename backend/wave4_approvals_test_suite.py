@@ -47,10 +47,13 @@ except FileNotFoundError:
     pass
 
 import sqlalchemy as sa  # noqa: E402
+
+import pyotp  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 from app.core.database import Base, engine, SessionLocal  # noqa: E402
-from app.core.security import get_password_hash  # noqa: E402
+from app.core.mfa import generate_totp_secret  # noqa: E402
+from app.core.security import encrypt_secret, get_password_hash  # noqa: E402
 from app.main import app  # noqa: E402
 from app.models.department import Department  # noqa: E402
 from app.models.employee import Employee  # noqa: E402
@@ -114,7 +117,16 @@ emp_b = _employee("W4-B", manager_id=emp_mgr2.id)
 emp_d = _employee("W4-D")
 
 
+#: Fixture TOTP secrets: MFA-enrolled roles answer 202 mfa_required
+#: (access None, challenge-only) and finish at POST /auth/mfa/challenge.
+_SECRETS: dict[str, str] = {}
+
+
 def _user(username: str, role: str, employee_id: int | None = None) -> None:
+    enrolled = role in ("SuperAdmin", "HR")
+    secret = generate_totp_secret() if enrolled else None
+    if secret is not None:
+        _SECRETS[username] = secret
     db.add(
         User(
             username=username,
@@ -123,7 +135,8 @@ def _user(username: str, role: str, employee_id: int | None = None) -> None:
             role=role,
             is_active=True,
             employee_id=employee_id,
-            mfa_enabled=role in ("SuperAdmin", "HR"),
+            mfa_enabled=enrolled,
+            mfa_secret_hash=encrypt_secret(secret) if secret is not None else None,
         )
     )
     db.commit()
@@ -147,11 +160,22 @@ client = TestClient(app, raise_server_exceptions=False)
 
 
 def _headers(username: str) -> dict:
-    token = client.post(
+    r = client.post(
         "/api/v1/auth/login",
         json={"username": username, "password": PASSWORD},
-    ).json()["access_token"]
-    return {"Authorization": f"Bearer {token}"}
+    )
+    if r.status_code == 202 and r.json().get("mfa_required"):
+        assert r.json().get("access_token") is None, "challenge must carry no session token"
+        assert _SECRETS.get(username) is not None, f"no fixture TOTP secret for {username}"
+        r = client.post(
+            "/api/v1/auth/mfa/challenge",
+            json={
+                "mfa_token": r.json()["mfa_token"],
+                "totp_code": pyotp.TOTP(_SECRETS[username]).now(),
+            },
+        )
+    assert r.status_code == 200, r.text[:200]
+    return {"Authorization": f"Bearer {r.json()['access_token']}"}
 
 
 H_HR = _headers("wave_hr")

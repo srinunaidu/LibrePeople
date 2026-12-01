@@ -33,6 +33,8 @@ os.environ["ORACLE_WALLET_DIR"] = ""
 os.environ["ORACLE_WALLET_PASSWORD"] = ""
 os.environ["ORACLE_USER"] = ""
 os.environ["ORACLE_PASSWORD"] = ""
+os.environ["FIELD_ENCRYPTION_KEYS"] = "lp-test-key:local-test-field-encryption-secret-0123456789"
+os.environ["FIELD_ENCRYPTION_ACTIVE_KEY_ID"] = "lp-test-key"
 try:
     os.remove(DB_PATH)
 except FileNotFoundError:
@@ -40,8 +42,11 @@ except FileNotFoundError:
 
 from fastapi.testclient import TestClient  # noqa: E402
 
+import pyotp  # noqa: E402
+
 from app.core.database import Base, SessionLocal, engine  # noqa: E402
-from app.core.security import get_password_hash  # noqa: E402
+from app.core.mfa import generate_totp_secret  # noqa: E402
+from app.core.security import encrypt_secret, get_password_hash  # noqa: E402
 from app.models.department import Department  # noqa: E402
 from app.models.employee import Employee  # noqa: E402
 from app.models.job import Job  # noqa: E402
@@ -50,13 +55,20 @@ from app.models.user import User  # noqa: E402
 from app.main import app  # noqa: E402
 
 Base.metadata.create_all(bind=engine)
+#: Fixture TOTP secrets: MFA-enrolled roles answer 202 mfa_required
+#: (access None, challenge-only) and finish at POST /auth/mfa/challenge.
+_SA_SECRET = generate_totp_secret()
+_HR_SECRET = generate_totp_secret()
+_SECRETS = {"sa_admin": _SA_SECRET, "hr_user": _HR_SECRET}
 session = SessionLocal()
 session.add(User(username="sa_admin", email="sa@example.com",
                  hashed_password=get_password_hash("SuperAdminPass12345"),
-                 role="SuperAdmin", is_active=True, mfa_enabled=True))
+                 role="SuperAdmin", is_active=True, mfa_enabled=True,
+                 mfa_secret_hash=encrypt_secret(_SA_SECRET)))
 session.add(User(username="hr_user", email="hr@example.com",
                  hashed_password=get_password_hash("HRPass12345"),
-                 role="HR", is_active=True, mfa_enabled=True))
+                 role="HR", is_active=True, mfa_enabled=True,
+                 mfa_secret_hash=encrypt_secret(_HR_SECRET)))
 department = Department(name="Payroll", code="PAY")
 session.add(department)
 session.flush()
@@ -119,6 +131,16 @@ def assert_envelope(r, code=None, status=None):
 
 def login(u: str, p: str) -> dict:
     r = client.post("/api/v1/auth/login", json={"username": u, "password": p})
+    if r.status_code == 202 and r.json().get("mfa_required"):
+        assert r.json().get("access_token") is None, "challenge must carry no session token"
+        assert _SECRETS.get(u) is not None, f"no fixture TOTP secret for {u}"
+        r = client.post(
+            "/api/v1/auth/mfa/challenge",
+            json={
+                "mfa_token": r.json()["mfa_token"],
+                "totp_code": pyotp.TOTP(_SECRETS[u]).now(),
+            },
+        )
     assert r.status_code == 200, r.text
     return {"Authorization": f"Bearer {r.json()['access_token']}"}
 
